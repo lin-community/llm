@@ -1,0 +1,521 @@
+//! HTTP/1.1 & HTTPS execution methods for `Client` (requires `BuildTarget.HAS_NET`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+import std.net
+import std.strings
+
+fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
+	let n = a.Len()
+	if b.Len() != n { return false }
+	var i = 0
+	for i < n {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca >= b'A' && ca <= b'Z' {
+			ca += 32
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb += 32
+		}
+		if ca != cb { return false }
+		i += 1
+	}
+	true
+}
+
+fun GetHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
+	for k, v in hdrs {
+		if AsciiEqIgnoreCase(k, name) { return .Some(v) }
+	}
+	.None
+}
+
+fun IsChunkedTransfer(hdrs: Map[String, String]) -> Bool {
+	match GetHeaderCI(hdrs, "Transfer-Encoding") {
+		.Some(v) => v.ToLower().Contains("chunked")
+		.None => false
+	}
+}
+
+fun FindCrlf(s: String, start: I64) -> I64 {
+	var i = start
+	let limit = s.Len() - 1
+	for i < limit {
+		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' { return i }
+		i += 1
+	}
+	-1
+}
+
+fun FindHeaderEnd(s: String) -> I64 {
+	var i = 0
+	let limit = s.Len() - 3
+	for i < limit {
+		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' && s.ByteAt(i + 2) == b'\r' && s.ByteAt(i + 3) == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ParseChunkSizeHex(line: String) -> I64 ! String {
+	// Strip optional chunk extensions (;...)
+	var end = line.Len()
+	var i = 0
+	for i < line.Len() {
+		if line.ByteAt(i) == b';' {
+			end = i
+			break
+		}
+		i += 1
+	}
+	let raw = line.Slice(0, end).Trim()
+	if raw.Len() == 0 { return .Err("http: empty chunk size") }
+	var acc: I64 = 0
+	var k = 0
+	for k < raw.Len() {
+		let d = HexDigitVal(raw.ByteAt(k))
+		if d < 0 { return .Err("http: invalid hex chunk size: " + raw) }
+		acc = acc << 4 | d
+		k += 1
+	}
+	.Ok(acc)
+}
+
+struct ChunkedDecoder {
+	buf: String
+	done: Bool
+}
+
+def ChunkedDecoder {
+	/// Incremental RFC 9112 `Transfer-Encoding: chunked` body decoder.
+
+	fun New() -> ChunkedDecoder {
+		ChunkedDecoder{ buf: ""; done: false }
+	}
+
+	fun Feed(var self, data: String) -> String ! String {
+		if self.done { return .Ok("") }
+		if data.Len() > 0 {
+			self.buf = self.buf + data
+		}
+		let sb = StringBuilder.New()
+		for !self.done {
+			let lineEnd = FindCrlf(self.buf, 0)
+			if lineEnd < 0 { break }
+			let sizeLine = self.buf.Slice(0, lineEnd)
+			let chunkSize = try ParseChunkSizeHex(sizeLine)
+			if chunkSize == 0 {
+				// Need trailing CRLF after 0-length chunk (or trailers + CRLF)
+				let afterZero = lineEnd + 2
+				if afterZero + 2 <= self.buf.Len() && self.buf.ByteAt(afterZero) == b'\r' && self.buf.ByteAt(afterZero + 1) == b'\n' {
+					self.buf = self.buf.Slice(afterZero + 2, self.buf.Len())
+					self.done = true
+					break
+				}
+				let trailerEnd = FindHeaderEnd(self.buf.Slice(lineEnd, self.buf.Len()))
+				if trailerEnd >= 0 {
+					self.buf = self.buf.Slice(lineEnd + trailerEnd + 4, self.buf.Len())
+					self.done = true
+					break
+				}
+				break
+			}
+			let dataStart = lineEnd + 2
+			let dataEnd = dataStart + chunkSize
+			if dataEnd + 2 > self.buf.Len() { break }
+			if self.buf.ByteAt(dataEnd) != b'\r' || self.buf.ByteAt(dataEnd + 1) != b'\n' {
+				return .Err("http: missing CRLF after chunk payload")
+			}
+			sb.Append(self.buf.Slice(dataStart, dataEnd))
+			self.buf = self.buf.Slice(dataEnd + 2, self.buf.Len())
+		}
+		.Ok(sb.Build())
+	}
+}
+
+/// Decodes a complete HTTP/1.1 `Transfer-Encoding: chunked` body payload.
+pub fun DecodeChunkedBody(raw: String) -> String ! String {
+	var dec = ChunkedDecoder.New()
+	let out = try dec.Feed(raw)
+	if !dec.done { return .Err("http: truncated chunked body") }
+	.Ok(out)
+}
+
+fun FormatHttp11Wire(spec: HttpRequestSpec, u: http.ParsedUrl) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(spec.method)
+	sb.Append(" ")
+	sb.Append(u.path)
+	sb.Append(" HTTP/1.1\r\nHost: ")
+	sb.Append(u.host)
+	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
+	if u.port != defaultPort {
+		sb.Append(":")
+		sb.AppendI64(u.port)
+	}
+	sb.Append("\r\n")
+	for k, v in spec.headers {
+		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") || AsciiEqIgnoreCase(k, "Connection") {
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+	if spec.body.Len() > 0 || spec.method == "POST" || spec.method == "PUT" || spec.method == "PATCH" {
+		sb.Append("Content-Length: ")
+		sb.AppendI64(spec.body.Len())
+		sb.Append("\r\n")
+	}
+	sb.Append("Connection: close\r\n\r\n")
+	sb.Append(spec.body)
+	sb.Build()
+}
+
+fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
+	var offset = 0
+	for offset < data.Len() {
+		let rem = if offset == 0 { data } else { data.Slice(offset, data.Len()) }
+		let sent = try conn.Send(rem)
+		if sent <= 0 { return .Err("tcp send wrote 0 bytes") }
+		offset += sent
+	}
+	.Ok(.())
+}
+
+fun ReadHttpHead(conn: net.TcpStream) -> struct(http.Response, String) ! LlmError {
+	var raw = ""
+	for {
+		let sep = FindHeaderEnd(raw)
+		if sep >= 0 {
+			let headRaw = raw.Slice(0, sep + 4)
+			let leftover = raw.Slice(sep + 4, raw.Len())
+			let resp = match http.ParseResponse(headRaw) {
+				.Ok(r) => r
+				.Err(e) => return .Err(LlmError.Parse("http response header: " + e))
+			}
+			return .Ok(.(resp, leftover))
+		}
+		let chunk = match conn.Recv(4096) {
+			.Ok(c) => c
+			.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
+		}
+		if chunk.Len() == 0 {
+			return .Err(LlmError.Parse("http: connection closed before response headers completed"))
+		}
+		raw = raw + chunk
+		if raw.Len() > 65536 {
+			return .Err(LlmError.Parse("http: response headers exceed 64 KiB"))
+		}
+	}
+	.Err(LlmError.Parse("http: failed to read response headers"))
+}
+
+fun ReadHttpBodyComplete(conn: net.TcpStream, resp: http.Response, leftover: String) -> String ! LlmError {
+	if IsChunkedTransfer(resp.headers) {
+		var dec = ChunkedDecoder.New()
+		let body = StringBuilder.New()
+		let first = match dec.Feed(leftover) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LlmError.Parse(e))
+		}
+		body.Append(first)
+		for !dec.done {
+			let chunk = match conn.Recv(8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
+			}
+			if chunk.Len() == 0 {
+				return .Err(LlmError.Parse("http: unexpected EOF in chunked body"))
+			}
+			let piece = match dec.Feed(chunk) {
+				.Ok(s) => s
+				.Err(e) => return .Err(LlmError.Parse(e))
+			}
+			body.Append(piece)
+		}
+		return .Ok(body.Build())
+	}
+
+	if let .Some(clStr) = GetHeaderCI(resp.headers, "Content-Length") {
+		let need = match I64.Parse(clStr.Trim()) {
+			.Some(n) => if n < 0 { 0 } else { n }
+			.None => 0
+		}
+		let body = StringBuilder.New()
+		body.Append(leftover)
+		for body.Len() < need {
+			let chunk = match conn.Recv(8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
+			}
+			if chunk.Len() == 0 { break }
+			body.Append(chunk)
+		}
+		let built = body.Build()
+		if built.Len() > need { return .Ok(built.Slice(0, need)) }
+		return .Ok(built)
+	}
+
+	// Read until EOF (Connection: close)
+	let body = StringBuilder.New()
+	body.Append(leftover)
+	for {
+		let chunk = match conn.Recv(8192) {
+			.Ok(c) => c
+			.Err(_) => break
+		}
+		if chunk.Len() == 0 { break }
+		body.Append(chunk)
+	}
+	.Ok(body.Build())
+}
+
+fun ExecutePlainHttp(spec: HttpRequestSpec, u: http.ParsedUrl) -> http.Response ! LlmError {
+	let ip = match net.ResolveHost(u.host) {
+		.Ok(addr) => addr
+		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e))
+	}
+	var conn = match net.TcpStream.Connect(ip, u.port) {
+		.Ok(c) => c
+		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e))
+	}
+	defer {
+		conn.Close()
+	}
+	if spec.timeoutMs > 0 {
+		conn.SetReadTimeoutMs(spec.timeoutMs)
+		conn.SetWriteTimeoutMs(spec.timeoutMs)
+	}
+	let wire = FormatHttp11Wire(spec, u)
+	if let .Err(e) = SendAllTcp(conn, wire) {
+		return .Err(LlmError.Transport("http send failed: " + e))
+	}
+	let pair = try ReadHttpHead(conn)
+	var resp = pair.0
+	let body = try ReadHttpBodyComplete(conn, resp, pair.1)
+	resp.body = body
+	.Ok(resp)
+}
+
+fun FeedSseAndInvoke(var parser: SseParser, var acc: StreamAccumulator, data: String, onChunk: (ChatChunk) -> Unit) -> Bool ! LlmError {
+	let events = parser.Feed(data)
+	var i = 0
+	for i < events.Len() {
+		let ev = events[i]
+		let trimmed = ev.data.Trim()
+		if trimmed == "[DONE]" {
+			_ = try acc.FeedSseEvent(ev)
+			return .Ok(true)
+		}
+		if trimmed != "" {
+			let chunk = try ParseChatChunk(trimmed)
+			acc.Push(chunk)
+			onChunk(chunk)
+		}
+		i += 1
+	}
+	.Ok(false)
+}
+
+fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (ChatChunk) -> Unit) -> ChatResponse ! LlmError {
+	let ip = match net.ResolveHost(u.host) {
+		.Ok(addr) => addr
+		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e))
+	}
+	var conn = match net.TcpStream.Connect(ip, u.port) {
+		.Ok(c) => c
+		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e))
+	}
+	defer {
+		conn.Close()
+	}
+	if spec.timeoutMs > 0 {
+		conn.SetReadTimeoutMs(spec.timeoutMs)
+		conn.SetWriteTimeoutMs(spec.timeoutMs)
+	}
+	let wire = FormatHttp11Wire(spec, u)
+	if let .Err(e) = SendAllTcp(conn, wire) {
+		return .Err(LlmError.Transport("http send failed: " + e))
+	}
+	let pair = try ReadHttpHead(conn)
+	let resp = pair.0
+	let leftover = pair.1
+	if resp.status < 200 || resp.status >= 300 {
+		let errBody = try ReadHttpBodyComplete(conn, resp, leftover)
+		return .Err(ParseErrorResponse(resp.status, errBody))
+	}
+
+	var parser = SseParser.New()
+	var acc = StreamAccumulator.New()
+	if IsChunkedTransfer(resp.headers) {
+		var dec = ChunkedDecoder.New()
+		let first = match dec.Feed(leftover) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LlmError.Parse(e))
+		}
+		if first.Len() > 0 {
+			if try FeedSseAndInvoke(var parser, var acc, first, onChunk) {
+				return .Ok(acc.Build())
+			}
+		}
+		for !dec.done {
+			let rawChunk = match conn.Recv(4096) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
+			}
+			if rawChunk.Len() == 0 { break }
+			let decoded = match dec.Feed(rawChunk) {
+				.Ok(s) => s
+				.Err(e) => return .Err(LlmError.Parse(e))
+			}
+			if decoded.Len() > 0 {
+				if try FeedSseAndInvoke(var parser, var acc, decoded, onChunk) {
+					return .Ok(acc.Build())
+				}
+			}
+		}
+	} else {
+		let hasCl: ?I64 = match GetHeaderCI(resp.headers, "Content-Length") {
+			.Some(s) => I64.Parse(s.Trim())
+			.None => .None
+		}
+		var readBytes = leftover.Len()
+		if leftover.Len() > 0 {
+			if try FeedSseAndInvoke(var parser, var acc, leftover, onChunk) {
+				return .Ok(acc.Build())
+			}
+		}
+		for {
+			if let .Some(need) = hasCl {
+				if readBytes >= need { break }
+			}
+			let rawChunk = match conn.Recv(4096) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
+			}
+			if rawChunk.Len() == 0 { break }
+			readBytes += rawChunk.Len()
+			if try FeedSseAndInvoke(var parser, var acc, rawChunk, onChunk) {
+				return .Ok(acc.Build())
+			}
+		}
+	}
+
+	let tail = parser.Finish()
+	var i = 0
+	for i < tail.Len() {
+		let ev = tail[i]
+		let trimmed = ev.data.Trim()
+		if trimmed == "[DONE]" {
+			_ = try acc.FeedSseEvent(ev)
+			break
+		}
+		if trimmed != "" {
+			let chunk = try ParseChatChunk(trimmed)
+			acc.Push(chunk)
+			onChunk(chunk)
+		}
+		i += 1
+	}
+	.Ok(acc.Build())
+}
+
+def Client {
+	/// Executes a prepared `HttpRequestSpec` over HTTP/1.1 (`http://`) or system TLS (`https://`).
+	pub fun DoRequest(self, spec: HttpRequestSpec) -> http.Response ! LlmError {
+		let u = match http.ParseUrl(spec.url) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(LlmError.InvalidConfig(e))
+		}
+		if u.scheme == "https" { return ExecuteHttpsCurl(spec) }
+		ExecutePlainHttp(spec, u)
+	}
+
+	/// Sends a non-streaming `POST /chat/completions` request and decodes the `ChatResponse`.
+
+	pub fun Chat(self, req: ChatRequest) -> ChatResponse ! LlmError {
+		if req.model.Trim() == "" {
+			return .Err(LlmError.InvalidConfig("chat request: model must not be empty"))
+		}
+		var effectiveReq = req
+		effectiveReq.stream = false
+		let spec = self.BuildChatHttpRequest(effectiveReq)
+		let resp = try self.DoRequest(spec)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(ParseErrorResponse(resp.status, resp.body))
+		}
+		DecodeChatResponse(resp.body)
+	}
+
+	/// Sends a streaming `POST /chat/completions` request (`"stream": true`), invoking `onChunk`
+	/// for each parsed `ChatChunk` and returning the accumulated `ChatResponse`.
+
+	pub fun ChatStream(self, req: ChatRequest, onChunk: (ChatChunk) -> Unit) -> ChatResponse ! LlmError {
+		if req.model.Trim() == "" {
+			return .Err(LlmError.InvalidConfig("chat request: model must not be empty"))
+		}
+		var effectiveReq = req
+		effectiveReq.stream = true
+		let spec = self.BuildChatHttpRequest(effectiveReq)
+		let u = match http.ParseUrl(spec.url) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(LlmError.InvalidConfig(e))
+		}
+		if u.scheme == "http" { return ExecutePlainHttpStream(spec, u, onChunk) }
+		let resp = try ExecuteHttpsCurl(spec)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(ParseErrorResponse(resp.status, resp.body))
+		}
+		var parser = SseParser.New()
+		var acc = StreamAccumulator.New()
+		_ = try FeedSseAndInvoke(var parser, var acc, resp.body, onChunk)
+		let tail = parser.Finish()
+		var i = 0
+		for i < tail.Len() {
+			let ev = tail[i]
+			let trimmed = ev.data.Trim()
+			if trimmed == "[DONE]" {
+				_ = try acc.FeedSseEvent(ev)
+				break
+			}
+			if trimmed != "" {
+				let chunk = try ParseChatChunk(trimmed)
+				acc.Push(chunk)
+				onChunk(chunk)
+			}
+			i += 1
+		}
+		.Ok(acc.Build())
+	}
+
+	/// Sends a `POST /embeddings` request and decodes the `EmbeddingResponse`.
+
+	pub fun Embeddings(self, req: EmbeddingRequest) -> EmbeddingResponse ! LlmError {
+		if req.model.Trim() == "" {
+			return .Err(LlmError.InvalidConfig("embedding request: model must not be empty"))
+		}
+		let spec = self.BuildEmbeddingsHttpRequest(req)
+		let resp = try self.DoRequest(spec)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(ParseErrorResponse(resp.status, resp.body))
+		}
+		DecodeEmbeddingResponse(resp.body)
+	}
+
+	/// Sends a `GET /models` request and decodes the `ListModelsResponse`.
+
+	pub fun ListModels(self) -> ListModelsResponse ! LlmError {
+		let spec = self.BuildListModelsHttpRequest()
+		let resp = try self.DoRequest(spec)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(ParseErrorResponse(resp.status, resp.body))
+		}
+		DecodeListModelsResponse(resp.body)
+	}
+}

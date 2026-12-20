@@ -1,0 +1,477 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ApproxEq(a: F64, b: F64, eps: F64) -> Bool {
+	let diff = if a >= b { a - b } else { b - a }
+	diff <= eps
+}
+
+@Test
+fun TestClientConfigAndUrlNormalization(t: ^testing.Test) {
+	let openai = ClientConfig.OpenAI("sk-openai")
+	t.Equal(openai.NormalizedBaseUrl(), "https://api.openai.com/v1")
+	t.Equal(openai.apiKey, "sk-openai")
+	t.Equal(openai.timeoutMs, DEFAULT_TIMEOUT_MS)
+
+	let ds = ClientConfig.DeepSeek("sk-ds")
+	t.Equal(ds.NormalizedBaseUrl(), "https://api.deepseek.com/v1")
+
+	let ollama = ClientConfig.Ollama()
+	t.Equal(ollama.NormalizedBaseUrl(), "http://127.0.0.1:11434/v1")
+	t.Equal(ollama.apiKey, "")
+
+	let custom = ClientConfig.Custom("  https://gateway.example.com/v1///  ", "sk-custom")
+	t.Equal(custom.NormalizedBaseUrl(), "https://gateway.example.com/v1")
+	t.Equal(custom.EndpointUrl("/chat/completions"), "https://gateway.example.com/v1/chat/completions")
+	t.Equal(custom.EndpointUrl("embeddings"), "https://gateway.example.com/v1/embeddings")
+	t.Equal(custom.EndpointUrl("///models"), "https://gateway.example.com/v1/models")
+
+	// Builder immutability & header sanitization
+	let derived = custom.WithOrganization("org-123").WithTimeoutMs(15000).WithHeader("X-Trace", "abc\r\nInjected: bad")
+	t.Equal(custom.organization, "")
+	t.Equal(custom.timeoutMs, DEFAULT_TIMEOUT_MS)
+	t.Assert(!custom.extraHeaders.Has("X-Trace"), "parent config extraHeaders must not be mutated")
+	t.Equal(derived.organization, "org-123")
+	t.Equal(derived.timeoutMs, 15000)
+
+	let client = Client.New(derived)
+	t.Equal(client.ChatUrl(), "https://gateway.example.com/v1/chat/completions")
+	t.Equal(client.EmbeddingsUrl(), "https://gateway.example.com/v1/embeddings")
+	t.Equal(client.ModelsUrl(), "https://gateway.example.com/v1/models")
+
+	let chatReq = ChatRequest.New("gpt-4o-mini", [ChatMessage.User("hi")])
+	let spec = client.BuildChatHttpRequest(chatReq)
+	t.Equal(spec.method, "POST")
+	t.Equal(spec.url, "https://gateway.example.com/v1/chat/completions")
+	t.Equal(spec.headers.GetOr("Authorization", ""), "Bearer sk-custom")
+	t.Equal(spec.headers.GetOr("OpenAI-Organization", ""), "org-123")
+	t.Equal(spec.headers.GetOr("Content-Type", ""), "application/json")
+	t.Equal(spec.headers.GetOr("Accept", ""), "application/json")
+	t.Equal(spec.headers.GetOr("X-Trace", ""), "abcInjected: bad")
+
+	let streamSpec = client.BuildChatHttpRequest(chatReq.WithStream(true))
+	t.Equal(streamSpec.headers.GetOr("Accept", ""), "text/event-stream")
+
+	let modelsSpec = client.BuildListModelsHttpRequest()
+	t.Equal(modelsSpec.method, "GET")
+	t.Equal(modelsSpec.body, "")
+	t.Assert(!modelsSpec.headers.Has("Content-Type"), "GET request should omit Content-Type")
+}
+
+@Test
+fun TestJsonParserEdgeCases(t: ^testing.Test) {
+	let sample = "{\"int\":-42,\"float\":0.75,\"sci\":-1.25e-4,\"big\":2.5E+3,\"bool\":true,\"nil\":null,\"esc\":\"a\\nb\\tc\\\"d\\\\e\\/f\\u0041\\u4E2D\\uD83D\\uDE80\"}"
+	let parsed = match ParseJson(sample) {
+		.Ok(v) => *v
+		.Err(e) => {
+			t.Fail("ParseJson failed: " + e)
+			JVal.Null
+		}
+	}
+	t.Equal(JFieldI64(parsed, "int", 0), -42)
+	if let .Some(fv) = parsed.Get("float") {
+		if let .Some(f) = (*fv).AsF64() {
+			t.Assert(ApproxEq(f, 0.75, 1e-9), "float mismatch")
+		} else {
+			t.Fail("expected float")
+		}
+	}
+	if let .Some(sv) = parsed.Get("sci") {
+		if let .Some(f) = (*sv).AsF64() {
+			t.Assert(ApproxEq(f, -0.000125, 1e-12), "sci float mismatch")
+		} else {
+			t.Fail("expected sci float")
+		}
+	}
+	if let .Some(bv) = parsed.Get("big") {
+		if let .Some(f) = (*bv).AsF64() {
+			t.Assert(ApproxEq(f, 2500.0, 1e-9), "big float mismatch")
+		} else {
+			t.Fail("expected big float")
+		}
+	}
+	t.Equal(JFieldStr(parsed, "esc", ""), "a\nb\tc\"d\\e/fA中🚀")
+
+	// Reject malformed JSON inputs
+	let badInputs: List[String] = ["", "{\"a\": 01}", "{\"a\": 1} trailing", "{\"a\": \"unterminated}", "{\"a\" 1}", "{\"a\": \"\\x\"}", "{\"a\": 1.}", "{\"a\": 1e}", "[1, 2,]"]
+	var i = 0
+	for i < badInputs.Len() {
+		if let .Ok(_) = ParseJson(badInputs[i]) {
+			t.Fail("expected ParseJson error for: " + badInputs[i])
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestChatRequestEncodingAndToolCalling(t: ^testing.Test) {
+	let weatherSchema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+	let tools: List[ToolDef] = [ToolDef.Function("get_weather", "Get current weather for a city", weatherSchema)]
+	let msgs: List[ChatMessage] = [ChatMessage.System("You are concise."), ChatMessage.User("Weather in \"Tokyo\"?\nLine 2"), ChatMessage.AssistantToolCalls("", [ToolCall.Function("call_1", "get_weather", "{\"city\":\"Tokyo\"}")]), ChatMessage.Tool("call_1", "{\"temp_c\":22}").WithName("get_weather")]
+	let req = ChatRequest.New("gpt-4o", msgs).WithTemperature(0.25).WithTopP(0.9).WithMaxTokens(512).WithStop(["END", "\n\n"]).WithTools(tools).WithResponseFormat(ResponseFormat.JsonObject())
+
+	let encoded = req.ToJson()
+	let root = match ParseJson(encoded) {
+		.Ok(v) => *v
+		.Err(e) => {
+			t.Fail("encoded ChatRequest is not valid JSON: " + e + " => " + encoded)
+			JVal.Null
+		}
+	}
+	t.Equal(JFieldStr(root, "model", ""), "gpt-4o")
+	t.Equal(JFieldI64(root, "max_tokens", 0), 512)
+	if let .Some(tv) = root.Get("temperature") {
+		t.Assert(ApproxEq((*tv).AsF64() ?? -1.0, 0.25, 1e-9), "temperature mismatch")
+	} else {
+		t.Fail("missing temperature")
+	}
+	if let .Some(pv) = root.Get("top_p") {
+		t.Assert(ApproxEq((*pv).AsF64() ?? -1.0, 0.9, 1e-9), "top_p mismatch")
+	} else {
+		t.Fail("missing top_p")
+	}
+	if let .Some(rf) = root.Get("response_format") {
+		t.Equal(JFieldStr(*rf, "type", ""), "json_object")
+	} else {
+		t.Fail("missing response_format")
+	}
+	if let .Some(mv) = root.Get("messages") {
+		let arr = (*mv).AsArr() ?? []
+		t.Equal(arr.Len(), 4)
+		let m1 = *arr[1]
+		t.Equal(JFieldStr(m1, "content", ""), "Weather in \"Tokyo\"?\nLine 2")
+		// Assistant message with only toolCalls must encode content as null
+		let m2 = *arr[2]
+		if let .Some(c2) = m2.Get("content") {
+			t.Assert((*c2).IsNull(), "assistant tool-call-only message should have null content")
+		} else {
+			t.Fail("missing content key on assistant message")
+		}
+		let m3 = *arr[3]
+		t.Equal(JFieldStr(m3, "role", ""), "tool")
+		t.Equal(JFieldStr(m3, "tool_call_id", ""), "call_1")
+		t.Equal(JFieldStr(m3, "name", ""), "get_weather")
+	} else {
+		t.Fail("missing messages")
+	}
+
+	// Verify JsonSchema response format serialization
+	let schemaReq = ChatRequest.New("gpt-4o-mini", [ChatMessage.User("hi")]).WithResponseFormat(ResponseFormat.JsonSchema("answer", "{\"type\":\"object\"}", true)).WithStream(true)
+	let sRoot = match ParseJson(schemaReq.ToJson()) {
+		.Ok(v) => *v
+		.Err(e) => {
+			t.Fail("invalid json_schema request: " + e)
+			JVal.Null
+		}
+	}
+	if let .Some(st) = sRoot.Get("stream") {
+		t.Equal((*st).AsBool() ?? false, true)
+	} else {
+		t.Fail("expected stream:true")
+	}
+	if let .Some(rf) = sRoot.Get("response_format") {
+		t.Equal(JFieldStr(*rf, "type", ""), "json_schema")
+		if let .Some(js) = (*rf).Get("json_schema") {
+			t.Equal(JFieldStr(*js, "name", ""), "answer")
+			if let .Some(strct) = (*js).Get("strict") {
+				t.Equal((*strct).AsBool() ?? false, true)
+			}
+		} else {
+			t.Fail("missing json_schema object")
+		}
+	}
+}
+
+@Test
+fun TestChatResponseDecoding(t: ^testing.Test) {
+	let raw = "{\"id\":\"chatcmpl-123\",\"object\":\"chat.completion\",\"created\":1710000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello from Lin!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}"
+	let resp = match ChatResponse.FromJson(raw) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeChatResponse failed: " + e.Format())
+			return
+		}
+	}
+	t.Equal(resp.id, "chatcmpl-123")
+	t.Equal(resp.model, "gpt-4o-mini")
+	t.Equal(resp.created, 1710000000)
+	t.Equal(resp.FirstContent(), "Hello from Lin!")
+	t.Equal(resp.FirstFinishReason(), "stop")
+	t.Equal(resp.usage.promptTokens, 12)
+	t.Equal(resp.usage.completionTokens, 4)
+	t.Equal(resp.usage.totalTokens, 16)
+
+	// Tool call response with null content
+	let toolRaw = "{\"id\":\"chatcmpl-tc\",\"object\":\"chat.completion\",\"created\":1710000001,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"lin lang\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":30}}"
+	let tcResp = match DecodeChatResponse(toolRaw) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("tool call decode failed: " + e.Format())
+			return
+		}
+	}
+	t.Equal(tcResp.FirstContent(), "")
+	t.Equal(tcResp.FirstFinishReason(), "tool_calls")
+	let calls = tcResp.FirstToolCalls()
+	t.Equal(calls.Len(), 1)
+	t.Equal(calls[0].id, "call_abc")
+	t.Equal(calls[0].kind, "function")
+	t.Equal(calls[0].function.name, "search")
+	t.Equal(calls[0].function.arguments, "{\"q\":\"lin lang\"}")
+
+	// Empty choices edge case
+	let emptyResp = match DecodeChatResponse("{\"id\":\"c0\",\"model\":\"m\",\"choices\":[]}") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("empty choices decode failed: " + e.Format())
+			return
+		}
+	}
+	t.Equal(emptyResp.FirstContent(), "")
+	t.Equal(emptyResp.FirstFinishReason(), "")
+	t.Equal(emptyResp.FirstToolCalls().Len(), 0)
+	match emptyResp.FirstMessage() {
+		.None => {}
+		.Some(_) => t.Fail("expected None for empty choices")
+	}
+
+	// Invalid JSON yields LlmErrorKind.Parse
+	match DecodeChatResponse("not json") {
+		.Ok(_) => t.Fail("expected parse error")
+		.Err(e) => {
+			// WORKAROUND(lin): t.Equal[T] compares enum stack addresses instead of value/Eq
+			t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+			t.Equal(e.kind.ToString(), "parse")
+		}
+	}
+	match DecodeChatResponse("[1,2,3]") {
+		.Ok(_) => t.Fail("expected parse error for non-object JSON")
+		.Err(e) => t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+	}
+}
+
+@Test
+fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
+	let single = EmbeddingRequest.Single("text-embedding-3-small", "hello world").WithDimensions(3).WithEncodingFormat("float")
+	let sJson = single.ToJson()
+	let sObj = match ParseJson(sJson) {
+		.Ok(v) => *v
+		.Err(e) => {
+			t.Fail("single embedding JSON invalid: " + e)
+			JVal.Null
+		}
+	}
+	t.Equal(JFieldStr(sObj, "model", ""), "text-embedding-3-small")
+	t.Equal(JFieldStr(sObj, "input", ""), "hello world")
+	t.Equal(JFieldI64(sObj, "dimensions", 0), 3)
+	t.Equal(JFieldStr(sObj, "encoding_format", ""), "float")
+
+	let batch = EmbeddingRequest.Batch("text-embedding-3-small", ["one", "two"])
+	let bObj = match ParseJson(batch.ToJson()) {
+		.Ok(v) => *v
+		.Err(e) => {
+			t.Fail("batch embedding JSON invalid: " + e)
+			JVal.Null
+		}
+	}
+	if let .Some(iv) = bObj.Get("input") {
+		let arr = (*iv).AsArr() ?? []
+		t.Equal(arr.Len(), 2)
+		t.Equal((*arr[0]).AsStr() ?? "", "one")
+		t.Equal((*arr[1]).AsStr() ?? "", "two")
+	} else {
+		t.Fail("missing batch input array")
+	}
+
+	let embRaw = "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[-0.006929,0.015,1.25e-3]}],\"model\":\"text-embedding-3-small\",\"usage\":{\"prompt_tokens\":5,\"total_tokens\":5}}"
+	let embResp = match EmbeddingResponse.FromJson(embRaw) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeEmbeddingResponse failed: " + e.Format())
+			return
+		}
+	}
+	t.Equal(embResp.model, "text-embedding-3-small")
+	t.Equal(embResp.usage.totalTokens, 5)
+	let vec = embResp.FirstEmbedding()
+	t.Equal(vec.Len(), 3)
+	t.Assert(ApproxEq(vec[0], -0.006929, 1e-9), "vec[0] mismatch")
+	t.Assert(ApproxEq(vec[1], 0.015, 1e-9), "vec[1] mismatch")
+	t.Assert(ApproxEq(vec[2], 0.00125, 1e-9), "vec[2] mismatch")
+
+	let modelsRaw = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"openai\"},{\"id\":\"deepseek-chat\",\"object\":\"model\",\"created\":1700000001,\"owned_by\":\"deepseek\"}]}"
+	let modelsResp = match ListModelsResponse.FromJson(modelsRaw) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeListModelsResponse failed: " + e.Format())
+			return
+		}
+	}
+	let ids = modelsResp.ModelIds()
+	t.Equal(ids.Len(), 2)
+	t.Equal(ids[0], "gpt-4o")
+	t.Equal(ids[1], "deepseek-chat")
+	t.Equal(modelsResp.data[1].ownedBy, "deepseek")
+
+	// Reject non-numeric embedding element
+	match DecodeEmbeddingResponse("{\"data\":[{\"index\":0,\"embedding\":[\"bad\"]}]}") {
+		.Ok(_) => t.Fail("expected parse error for non-numeric embedding")
+		.Err(e) => t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+	}
+}
+
+@Test
+fun TestErrorResponseParsing(t: ^testing.Test) {
+	let authBody = "{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"}}"
+	let e401 = ParseErrorResponse(401, authBody)
+	// WORKAROUND(lin): t.Equal[T] compares enum stack addresses instead of value/Eq
+	t.Assert(e401.kind == .Api, "expected LlmErrorKind.Api")
+	t.Equal(e401.kind.ToString(), "api")
+	t.Equal(e401.status, 401)
+	t.Equal(e401.errorType, "invalid_request_error")
+	t.Equal(e401.code, "invalid_api_key")
+	t.Equal(e401.message, "Incorrect API key provided")
+	t.Assert(e401.IsAuthError(), "expected IsAuthError")
+	t.Assert(!e401.IsRateLimit(), "401 is not rate limit")
+	t.Assert(!e401.IsRetryable(), "401 is not retryable")
+	t.Assert(e401.Format().Contains("401"), "Format should include status")
+	t.Assert(e401.Format().Contains("invalid_api_key"), "Format should include code")
+
+	let rlBody = "{\"error\":{\"message\":\"Rate limit reached\",\"type\":\"tokens\",\"param\":\"model\",\"code\":\"rate_limit_exceeded\"}}"
+	let e429 = ParseErrorResponse(429, rlBody)
+	t.Assert(e429.IsRateLimit(), "expected IsRateLimit")
+	t.Assert(e429.IsRetryable(), "429 should be retryable")
+	t.Equal(e429.param, "model")
+
+	// Ollama style {"error": "model not found"}
+	let ollamaErr = ParseErrorResponse(404, "{\"error\":\"model 'llama3' not found\"}")
+	t.Equal(ollamaErr.status, 404)
+	t.Equal(ollamaErr.message, "model 'llama3' not found")
+
+	// Plain text 502 fallback
+	let plainErr = ParseErrorResponse(502, "Bad Gateway")
+	t.Equal(plainErr.message, "Bad Gateway")
+	t.Assert(plainErr.IsRetryable(), "502 should be retryable")
+}
+
+@Test
+fun TestSseParserLinesCommentsAndChunkSplits(t: ^testing.Test) {
+	match ParseSseLine("") {
+		.Blank => {}
+		_ => t.Fail("expected Blank")
+	}
+	match ParseSseLine(": keep-alive") {
+		.Comment(c) => t.Equal(c, "keep-alive")
+		_ => t.Fail("expected Comment")
+	}
+	match ParseSseLine("data: {\"a\":\"b:c\"}") {
+		.Field(k, v) => {
+			t.Equal(k, "data")
+			t.Equal(v, "{\"a\":\"b:c\"}")
+		}
+		_ => t.Fail("expected Field")
+	}
+	// Only ONE leading space after ':' is stripped per WHATWG SSE spec
+	match ParseSseLine("data:  indented") {
+		.Field(k, v) => {
+			t.Equal(k, "data")
+			t.Equal(v, " indented")
+		}
+		_ => t.Fail("expected Field")
+	}
+
+	// Full SSE payload with UTF-8 BOM, comments, CRLF, multi-line data, event/id/retry, and [DONE]
+	let full = "﻿: proxy heartbeat\r\nevent: message\r\nid: 42\r\nretry: 1500\r\ndata: line1\r\ndata: line2\r\n\r\ndata: [DONE]\r\n\r\n"
+
+	// Feed 1 byte at a time (worst-case chunk splitting, including splitting \r and \n!)
+	var p = SseParser.New()
+	let collected: List[SseEvent] = []
+	var i = 0
+	for i < full.Len() {
+		let evs = p.Feed(full.Slice(i, i + 1))
+		var j = 0
+		for j < evs.Len() {
+			collected.Push(evs[j])
+			j += 1
+		}
+		i += 1
+	}
+	let tail = p.Finish()
+	var k = 0
+	for k < tail.Len() {
+		collected.Push(tail[k])
+		k += 1
+	}
+
+	t.Equal(collected.Len(), 2)
+	t.Equal(collected[0].event, "message")
+	t.Equal(collected[0].id, "42")
+	t.Equal(collected[0].retry ?? -1, 1500)
+	t.Equal(collected[0].data, "line1\nline2")
+	t.Assert(!collected[0].IsDone(), "first event is not [DONE]")
+	t.Equal(collected[1].id, "42") // lastEventId persists per spec
+	t.Assert(collected[1].IsDone(), "second event should be [DONE]")
+}
+
+@Test
+fun TestSseStreamAccumulationContentReasoningAndToolCalls(t: ^testing.Test) {
+	let streamText = ": OPENROUTER PROCESSING\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Thinking...\"},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello, \"},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Lin!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n" + "data: [DONE]\n\n"
+
+	var parser = SseParser.New()
+	var acc = StreamAccumulator.New()
+	// Feed in irregular 17-byte slices
+	var pos = 0
+	for pos < streamText.Len() {
+		var end = pos + 17
+		if end > streamText.Len() {
+			end = streamText.Len()
+		}
+		let evs = parser.Feed(streamText.Slice(pos, end))
+		var i = 0
+		for i < evs.Len() {
+			match acc.FeedSseEvent(evs[i]) {
+				.Ok(_) => {}
+				.Err(e) => t.Fail("FeedSseEvent failed: " + e.Format())
+			}
+			i += 1
+		}
+		pos = end
+	}
+	t.Assert(acc.IsDone(), "accumulator should observe [DONE]")
+	t.Equal(acc.ReasoningContent(), "Thinking...")
+	let resp = acc.Build()
+	t.Equal(resp.id, "chatcmpl-s1")
+	t.Equal(resp.model, "deepseek-reasoner")
+	t.Equal(resp.FirstContent(), "Hello, Lin!")
+	t.Equal(resp.FirstFinishReason(), "stop")
+	t.Equal(resp.usage.totalTokens, 10)
+
+	// Interleaved streaming tool calls across two tool indices
+	let toolStream = "data: {\"id\":\"chatcmpl-tc2\",\"object\":\"chat.completion.chunk\",\"created\":1710000200,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-tc2\",\"object\":\"chat.completion.chunk\",\"created\":1710000200,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"UTC\\\"}\"}}]},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-tc2\",\"object\":\"chat.completion.chunk\",\"created\":1710000200,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" + "data: [DONE]\n\n"
+
+	let tcResp = match AccumulateStream(toolStream) {
+
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("AccumulateStream failed: " + e.Format())
+			return
+		}
+	}
+
+	t.Equal(tcResp.FirstFinishReason(), "tool_calls")
+	let calls = tcResp.FirstToolCalls()
+	t.Equal(calls.Len(), 2)
+	t.Equal(calls[0].id, "call_0")
+	t.Equal(calls[0].function.name, "get_weather")
+	t.Equal(calls[0].function.arguments, "{\"city\":\"Paris\"}")
+	t.Equal(calls[1].id, "call_1")
+	t.Equal(calls[1].function.name, "get_time")
+	t.Equal(calls[1].function.arguments, "{\"tz\":\"UTC\"}")
+
+	// Reject malformed streaming chunk JSON
+	match ParseChatChunk("{broken") {
+		.Ok(_) => t.Fail("expected parse error for malformed chunk")
+		.Err(e) => t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+	}
+}

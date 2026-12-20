@@ -1,0 +1,501 @@
+//! Internal RFC 8259 JSON parser and serializer supporting integers, floating-point numbers,
+//! Unicode `\uXXXX` escapes (including UTF-16 surrogate pairs), and strict syntax validation.
+
+import std.strings
+
+const MAX_JSON_DEPTH: I64 = 128
+
+struct JEntry {
+	key: String
+	val: ^JVal
+}
+
+enum JVal {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Float(F64)
+	Str(String)
+	Arr(List[^JVal])
+	Obj(List[JEntry])
+}
+
+def JVal {
+	fun Get(self, key: String) -> ?^JVal {
+		match self {
+			.Obj(entries) => {
+				var i = 0
+				for i < entries.Len() {
+					if entries[i].key == key { return .Some(entries[i].val) }
+					i += 1
+				}
+				.None
+			}
+			_ => .None
+		}
+	}
+
+	fun IsNull(self) -> Bool {
+		match self {
+			.Null => true
+			_ => false
+		}
+	}
+
+	fun AsStr(self) -> ?String {
+		match self {
+			.Str(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	fun AsBool(self) -> ?Bool {
+		match self {
+			.Bool(b) => .Some(b)
+			_ => .None
+		}
+	}
+
+	fun AsI64(self) -> ?I64 {
+		match self {
+			.Int(n) => .Some(n)
+			.Float(f) => .Some(f as I64)
+			_ => .None
+		}
+	}
+
+	fun AsF64(self) -> ?F64 {
+		match self {
+			.Float(f) => .Some(f)
+			.Int(n) => .Some(n as F64)
+			_ => .None
+		}
+	}
+
+	fun AsArr(self) -> ?List[^JVal] {
+		match self {
+			.Arr(items) => .Some(items)
+			_ => .None
+		}
+	}
+
+	fun AsObj(self) -> ?List[JEntry] {
+		match self {
+			.Obj(entries) => .Some(entries)
+			_ => .None
+		}
+	}
+}
+
+fun JFieldStr(obj: JVal, key: String, fallback: String) -> String {
+	match obj.Get(key) {
+		.Some(v) => {
+			match (*v).AsStr() {
+				.Some(s) => s
+				.None => fallback
+			}
+		}
+		.None => fallback
+	}
+}
+
+fun JFieldI64(obj: JVal, key: String, fallback: I64) -> I64 {
+	match obj.Get(key) {
+		.Some(v) => {
+			match (*v).AsI64() {
+				.Some(n) => n
+				.None => fallback
+			}
+		}
+		.None => fallback
+	}
+}
+
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
+	if cp < 0 || cp > 0x10FFFF {
+		// U+FFFD replacement character
+		sb.AppendByte(0xEF as U8)
+		sb.AppendByte(0xBF as U8)
+		sb.AppendByte(0xBD as U8)
+		return
+	}
+	if cp < 0x80 {
+		sb.AppendByte(cp as U8)
+	} else if cp < 0x800 {
+		sb.AppendByte((0xC0 | cp >> 6) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else if cp < 0x10000 {
+		sb.AppendByte((0xE0 | cp >> 12) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	} else {
+		sb.AppendByte((0xF0 | cp >> 18) as U8)
+		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
+		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+	}
+}
+
+struct JParser {
+	src: String
+	pos: I64
+	depth: I64
+}
+
+def JParser {
+	fun SkipWs(var self) {
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Peek(self) -> ?U8 {
+		self.src.GetByte(self.pos)
+	}
+
+	fun ParseValue(var self) -> ^JVal ! String {
+		self.SkipWs()
+		let b = match self.Peek() {
+			.Some(c) => c
+			.None => return .Err("json: unexpected end of input")
+		}
+		if b == b'n' { return self.ParseNull() }
+		if b == b't' || b == b'f' { return self.ParseBool() }
+		if b == b'"' {
+			let s = try self.ParseString()
+			return .Ok(box JVal.Str(s))
+		}
+		if b == b'[' { return self.ParseArray() }
+		if b == b'{' { return self.ParseObject() }
+		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNumber() }
+		.Err("json: unexpected character at byte " + I64ToString(self.pos))
+	}
+
+	fun ParseNull(var self) -> ^JVal ! String {
+		if self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "null" {
+			self.pos += 4
+			return .Ok(box JVal.Null)
+		}
+		.Err("json: invalid literal at byte " + I64ToString(self.pos))
+	}
+
+	fun ParseBool(var self) -> ^JVal ! String {
+		if self.pos + 4 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 4) == "true" {
+			self.pos += 4
+			return .Ok(box JVal.Bool(true))
+		}
+		if self.pos + 5 <= self.src.Len() && self.src.Slice(self.pos, self.pos + 5) == "false" {
+			self.pos += 5
+			return .Ok(box JVal.Bool(false))
+		}
+		.Err("json: invalid boolean literal at byte " + I64ToString(self.pos))
+	}
+
+	fun ParseNumber(var self) -> ^JVal ! String {
+		let start = self.pos
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'-' {
+			self.pos += 1
+		}
+		if self.pos >= self.src.Len() {
+			return .Err("json: incomplete number at byte " + I64ToString(start))
+		}
+		let first = self.src.ByteAt(self.pos)
+		if first == b'0' {
+			self.pos += 1
+			if self.pos < self.src.Len() {
+				let next = self.src.ByteAt(self.pos)
+				if next >= b'0' && next <= b'9' {
+					return .Err("json: leading zero in number at byte " + I64ToString(start))
+				}
+			}
+		} else if first >= b'1' && first <= b'9' {
+			for self.pos < self.src.Len() {
+				let c = self.src.ByteAt(self.pos)
+				if c >= b'0' && c <= b'9' {
+					self.pos += 1
+				} else {
+					break
+				}
+			}
+		} else {
+			return .Err("json: invalid number at byte " + I64ToString(start))
+		}
+
+		var isFloat = false
+		if self.pos < self.src.Len() && self.src.ByteAt(self.pos) == b'.' {
+			isFloat = true
+			self.pos += 1
+			let fracStart = self.pos
+			for self.pos < self.src.Len() {
+				let c = self.src.ByteAt(self.pos)
+				if c >= b'0' && c <= b'9' {
+					self.pos += 1
+				} else {
+					break
+				}
+			}
+			if self.pos == fracStart {
+				return .Err("json: missing fraction digits at byte " + I64ToString(start))
+			}
+		}
+		if self.pos < self.src.Len() && (self.src.ByteAt(self.pos) == b'e' || self.src.ByteAt(self.pos) == b'E') {
+			isFloat = true
+			self.pos += 1
+			if self.pos < self.src.Len() && (self.src.ByteAt(self.pos) == b'+' || self.src.ByteAt(self.pos) == b'-') {
+				self.pos += 1
+			}
+			let expStart = self.pos
+			for self.pos < self.src.Len() {
+				let c = self.src.ByteAt(self.pos)
+				if c >= b'0' && c <= b'9' {
+					self.pos += 1
+				} else {
+					break
+				}
+			}
+			if self.pos == expStart {
+				return .Err("json: missing exponent digits at byte " + I64ToString(start))
+			}
+		}
+
+		let raw = self.src.Slice(start, self.pos)
+		if !isFloat {
+			if let .Some(n) = I64.Parse(raw) {
+				return .Ok(box JVal.Int(n))
+			}
+		}
+		match F64.Parse(raw) {
+			.Some(f) => .Ok(box JVal.Float(f))
+			.None => .Err("json: invalid number: " + raw)
+		}
+	}
+
+	fun ParseHex4(var self) -> I64 ! String {
+		if self.pos + 4 > self.src.Len() {
+			return .Err("json: truncated \\uXXXX escape at byte " + I64ToString(self.pos))
+		}
+		var val: I64 = 0
+		var i = 0
+		for i < 4 {
+			let d = HexDigitVal(self.src.ByteAt(self.pos + i))
+			if d < 0 {
+				return .Err("json: invalid hex digit in \\uXXXX escape at byte " + I64ToString(self.pos + i))
+			}
+			val = val << 4 | d
+			i += 1
+		}
+		self.pos += 4
+		.Ok(val)
+	}
+
+	fun ParseString(var self) -> String ! String {
+		if self.Peek() != .Some(b'"') {
+			return .Err("json: expected '\"' at byte " + I64ToString(self.pos))
+		}
+		self.pos += 1
+		let sb = StringBuilder.New()
+		for self.pos < self.src.Len() {
+			let b = self.src.ByteAt(self.pos)
+			if b == b'"' {
+				self.pos += 1
+				return .Ok(sb.Build())
+			}
+			if b < 0x20 {
+				return .Err("json: unescaped control character in string at byte " + I64ToString(self.pos))
+			}
+			if b == b'\\' {
+				self.pos += 1
+				if self.pos >= self.src.Len() {
+					return .Err("json: unterminated escape sequence")
+				}
+				let esc = self.src.ByteAt(self.pos)
+				self.pos += 1
+				if esc == b'"' {
+					sb.AppendByte(b'"')
+				} else if esc == b'\\' {
+					sb.AppendByte(b'\\')
+				} else if esc == b'/' {
+					sb.AppendByte(b'/')
+				} else if esc == b'b' {
+					sb.AppendByte(0x08 as U8)
+				} else if esc == b'f' {
+					sb.AppendByte(0x0C as U8)
+				} else if esc == b'n' {
+					sb.AppendByte(b'\n')
+				} else if esc == b'r' {
+					sb.AppendByte(b'\r')
+				} else if esc == b't' {
+					sb.AppendByte(b'\t')
+				} else if esc == b'u' {
+					let u1 = try self.ParseHex4()
+					if u1 >= 0xD800 && u1 <= 0xDBFF {
+						if self.pos + 2 <= self.src.Len() && self.src.ByteAt(self.pos) == b'\\' && self.src.ByteAt(self.pos + 1) == b'u' {
+							self.pos += 2
+							let u2 = try self.ParseHex4()
+							if u2 >= 0xDC00 && u2 <= 0xDFFF {
+								let cp = 0x10000 + (u1 - 0xD800 << 10 | u2 - 0xDC00)
+								AppendUtf8CodePoint(sb, cp)
+							} else {
+								AppendUtf8CodePoint(sb, 0xFFFD)
+							}
+						} else {
+							AppendUtf8CodePoint(sb, 0xFFFD)
+						}
+					} else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+						AppendUtf8CodePoint(sb, 0xFFFD)
+					} else {
+						AppendUtf8CodePoint(sb, u1)
+					}
+				} else {
+					return .Err("json: invalid escape character at byte " + I64ToString(self.pos - 1))
+				}
+			} else {
+				sb.AppendByte(b)
+				self.pos += 1
+			}
+		}
+		.Err("json: unterminated string literal")
+	}
+
+	fun ParseArray(var self) -> ^JVal ! String {
+		if self.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		self.depth += 1
+		self.pos += 1 // '['
+		let items: List[^JVal] = []
+		self.SkipWs()
+		if self.Peek() == .Some(b']') {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(box JVal.Arr(items))
+		}
+		for {
+			let item = try self.ParseValue()
+			items.Push(item)
+			self.SkipWs()
+			match self.Peek() {
+				.Some(b',') => {
+					self.pos += 1
+				}
+				.Some(b']') => {
+					self.pos += 1
+					self.depth -= 1
+					return .Ok(box JVal.Arr(items))
+				}
+				_ => return .Err("json: expected ',' or ']' in array at byte " + I64ToString(self.pos))
+			}
+		}
+		.Err("json: unterminated array")
+	}
+
+	fun ParseObject(var self) -> ^JVal ! String {
+		if self.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		self.depth += 1
+		self.pos += 1 // '{'
+		let entries: List[JEntry] = []
+		self.SkipWs()
+		if self.Peek() == .Some(b'}') {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(box JVal.Obj(entries))
+		}
+		for {
+			self.SkipWs()
+			let k = try self.ParseString()
+			self.SkipWs()
+			if self.Peek() != .Some(b':') {
+				return .Err("json: expected ':' after object key at byte " + I64ToString(self.pos))
+			}
+			self.pos += 1
+			let v = try self.ParseValue()
+			entries.Push(JEntry{ key: k; val: v })
+			self.SkipWs()
+			match self.Peek() {
+				.Some(b',') => {
+					self.pos += 1
+				}
+				.Some(b'}') => {
+					self.pos += 1
+					self.depth -= 1
+					return .Ok(box JVal.Obj(entries))
+				}
+				_ => return .Err("json: expected ',' or '}' in object at byte " + I64ToString(self.pos))
+			}
+		}
+		.Err("json: unterminated object")
+	}
+}
+
+fun ParseJson(src: String) -> ^JVal ! String {
+	var p = JParser{ src: src; pos: 0; depth: 0 }
+	let val = try p.ParseValue()
+	p.SkipWs()
+	if p.pos != src.Len() {
+		return .Err("json: unexpected trailing characters at byte " + I64ToString(p.pos))
+	}
+	.Ok(val)
+}
+
+fun HexCharLower(n: I64) -> U8 {
+	if n < 10 {
+		(b'0' as I64 + n) as U8
+	} else {
+		(b'a' as I64 + (n - 10)) as U8
+	}
+}
+
+fun AppendJsonString(sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == 0x08 {
+			sb.Append("\\b")
+		} else if b == 0x0C {
+			sb.Append("\\f")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20 {
+			let n = b as I64
+			sb.Append("\\u00")
+			sb.AppendByte(HexCharLower(n >> 4 & 0xF))
+			sb.AppendByte(HexCharLower(n & 0xF))
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+}
+
+fun AppendJsonKey(sb: StringBuilder, var needComma: Bool, key: String) {
+	if needComma {
+		sb.AppendByte(b',')
+	}
+	needComma = true
+	AppendJsonString(sb, key)
+	sb.AppendByte(b':')
+}
