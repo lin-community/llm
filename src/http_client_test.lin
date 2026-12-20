@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
+import std.fs
 import std.http
 import std.net
 import std.testing
@@ -306,4 +307,34 @@ fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
 	}
 
 	srv.Join()
+}
+
+@Test
+fun TestStageCurlBodyLargePayload(t: ^testing.Test) {
+	// Exceed Windows CreateProcess 32 KB command-line limit to ensure temp-file staging works.
+	var payload = "0123456789"
+	var i = 0
+	for i < 12 {
+		payload = payload + payload
+		i += 1
+	}
+	t.Equal(payload.Len(), 40960)
+
+	let path = match StageCurlBody(payload) {
+
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("StageCurlBody failed: " + e.Format())
+			return
+		}
+	}
+
+	defer {
+		_ = fs.Remove(path)
+	}
+
+	match fs.ReadText(path) {
+		.Ok(content) => t.Equal(content.Len(), 40960)
+		.Err(e) => t.Fail("failed to read staged body: " + e.ToString())
+	}
 }

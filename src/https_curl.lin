@@ -2,9 +2,36 @@
 
 @file:When(BuildTarget.HAS_NET && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
 
+import std.fs
 import std.http
+import std.os
 import std.process
 import std.strings
+import std.time
+
+fun ResolveTempDir() -> String {
+	if let .Some(v) = os.LookupEnv("TMPDIR") {
+		if v != "" { return v }
+	}
+	if let .Some(v) = os.LookupEnv("TEMP") {
+		if v != "" { return v }
+	}
+	if let .Some(v) = os.LookupEnv("TMP") {
+		if v != "" { return v }
+	}
+	_ = fs.EnsureDir(".lin/tmp")
+	".lin/tmp"
+}
+
+fun StageCurlBody(body: String) -> String ! LlmError {
+	let dir = ResolveTempDir()
+	let sep = if dir.EndsWith("/") || dir.EndsWith("\\") { "" } else { "/" }
+	let path = dir + sep + "lin_llm_body_" + I64ToString(time.NowNanos()) + ".tmp"
+	if let .Err(e) = fs.WriteText(path, body) {
+		return .Err(LlmError.Transport("https: failed to stage request body: " + e.ToString()))
+	}
+	.Ok(path)
+}
 
 fun FindSubstr(s: String, needle: String) -> I64 {
 	let n = needle.Len()
@@ -36,6 +63,16 @@ fun UnwrapFinalHttpResponse(raw: String) -> String {
 }
 
 fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
+	var bodyPath = ""
+	if spec.body != "" {
+		bodyPath = try StageCurlBody(spec.body)
+	}
+	defer {
+		if bodyPath != "" {
+			_ = fs.Remove(bodyPath)
+		}
+	}
+
 	var cmd = process.Command.New("curl")
 	cmd.Arg("-sS")
 	cmd.Arg("-i")
@@ -55,10 +92,11 @@ fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
 		cmd.Arg("-H")
 		cmd.Arg(k + ": " + v)
 	}
-	if spec.body != "" {
-		cmd.Arg("--data-raw")
-		cmd.Arg(spec.body)
+	if bodyPath != "" {
+		cmd.Arg("--data-binary")
+		cmd.Arg("@" + bodyPath)
 	}
+	cmd.Arg("--")
 	cmd.Arg(spec.url)
 
 	let out = match cmd.Output() {
