@@ -5,6 +5,7 @@
 import std.http
 import std.net
 import std.strings
+import std.time
 
 fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
 	let n = a.Len()
@@ -34,7 +35,7 @@ fun GetHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
 
 fun IsChunkedTransfer(hdrs: Map[String, String]) -> Bool {
 	match GetHeaderCI(hdrs, "Transfer-Encoding") {
-		.Some(v) => v.ToLower().Contains("chunked")
+		.Some(v) => v.ToAsciiLower().Contains("chunked")
 		.None => false
 	}
 }
@@ -153,9 +154,9 @@ fun FormatHttp11Wire(spec: HttpRequestSpec, u: http.ParsedUrl) -> String {
 	sb.Append(" HTTP/1.1\r\nHost: ")
 	sb.Append(u.host)
 	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	if u.port != defaultPort {
+	if u.port as I64 != defaultPort {
 		sb.Append(":")
-		sb.AppendI64(u.port)
+		sb.AppendI64(u.port as I64)
 	}
 	sb.Append("\r\n")
 	for k, v in spec.headers {
@@ -177,31 +178,89 @@ fun FormatHttp11Wire(spec: HttpRequestSpec, u: http.ParsedUrl) -> String {
 	sb.Build()
 }
 
-fun SendAllTcp(conn: net.TcpStream, data: String) -> Unit ! String {
+fun RecvTcpChunk(var conn: net.TcpStream, max: I64) -> String ! String {
+	let buf: List[U8] = []
+	match conn.Read(buf, max) {
+		.Ok(_) => .Ok(String.FromBytes(buf[0..buf.Len()]))
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+fun SendAllTcp(var conn: net.TcpStream, data: String) -> Unit ! String {
+	let bytes = data.Bytes()
 	var offset = 0
-	for offset < data.Len() {
-		let rem = if offset == 0 { data } else { data.Slice(offset, data.Len()) }
-		let sent = try conn.Send(rem)
+	for offset < bytes.Len() {
+		let sent = match conn.Write(bytes[offset..bytes.Len()]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.ToString())
+		}
 		if sent <= 0 { return .Err("tcp send wrote 0 bytes") }
 		offset += sent
 	}
 	.Ok(.())
 }
 
-fun ReadHttpHead(conn: net.TcpStream) -> struct(http.Response, String) ! LlmError {
+fun ParseHttpResponseHead(headRaw: String) -> http.Response ! String {
+	let lines = headRaw.Split("\r\n")
+	if lines.Len() == 0 { return .Err("empty response status line") }
+	let statusLine = lines[0].Trim()
+	if !statusLine.StartsWith("HTTP/") {
+		return .Err("invalid HTTP status line: " + statusLine)
+	}
+	let sp1 = match statusLine.IndexOf(" ") {
+		.Some(idx) => idx
+		.None => return .Err("missing status code in status line")
+	}
+	let afterVer = statusLine.Slice(sp1 + 1, statusLine.Len()).TrimLeft()
+	var codeStr = afterVer
+	var statusText = ""
+	if let .Some(sp2) = afterVer.IndexOf(" ") {
+		codeStr = afterVer.Slice(0, sp2)
+		statusText = afterVer.Slice(sp2 + 1, afterVer.Len()).Trim()
+	}
+	let status = match I64.Parse(codeStr) {
+		.Some(code) => code
+		.None => return .Err("invalid HTTP status code: " + codeStr)
+	}
+	let hdrs: Map[String, String] = [:]
+	var i = 1
+	for i < lines.Len() {
+		let line = lines[i]
+		if line.Len() == 0 {
+			i += 1
+			continue
+		}
+		if let .Some(colon) = line.IndexOf(":") {
+			let k = line.Slice(0, colon).Trim()
+			let v = line.Slice(colon + 1, line.Len()).Trim()
+			if k.Len() > 0 {
+				hdrs.Set(k, v)
+			}
+		}
+		i += 1
+	}
+	.Ok(http.Response{
+		status: status
+		statusText: statusText
+		headers: hdrs
+		body: ""
+	})
+}
+
+fun ReadHttpHead(var conn: net.TcpStream) -> struct(http.Response, String) ! LlmError {
 	var raw = ""
 	for {
 		let sep = FindHeaderEnd(raw)
 		if sep >= 0 {
-			let headRaw = raw.Slice(0, sep + 4)
+			let headRaw = raw.Slice(0, sep)
 			let leftover = raw.Slice(sep + 4, raw.Len())
-			let resp = match http.ParseResponse(headRaw) {
+			let resp = match ParseHttpResponseHead(headRaw) {
 				.Ok(r) => r
 				.Err(e) => return .Err(LlmError.Parse("http response header: " + e))
 			}
 			return .Ok(.(resp, leftover))
 		}
-		let chunk = match conn.Recv(4096) {
+		let chunk = match RecvTcpChunk(var conn, 4096) {
 			.Ok(c) => c
 			.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
 		}
@@ -216,7 +275,7 @@ fun ReadHttpHead(conn: net.TcpStream) -> struct(http.Response, String) ! LlmErro
 	.Err(LlmError.Parse("http: failed to read response headers"))
 }
 
-fun ReadHttpBodyComplete(conn: net.TcpStream, resp: http.Response, leftover: String) -> String ! LlmError {
+fun ReadHttpBodyComplete(var conn: net.TcpStream, resp: http.Response, leftover: String) -> String ! LlmError {
 	if IsChunkedTransfer(resp.headers) {
 		var dec = ChunkedDecoder.New()
 		let body = StringBuilder.New()
@@ -226,7 +285,7 @@ fun ReadHttpBodyComplete(conn: net.TcpStream, resp: http.Response, leftover: Str
 		}
 		body.Append(first)
 		for !dec.done {
-			let chunk = match conn.Recv(8192) {
+			let chunk = match RecvTcpChunk(var conn, 8192) {
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
 			}
@@ -250,7 +309,7 @@ fun ReadHttpBodyComplete(conn: net.TcpStream, resp: http.Response, leftover: Str
 		let body = StringBuilder.New()
 		body.Append(leftover)
 		for body.Len() < need {
-			let chunk = match conn.Recv(8192) {
+			let chunk = match RecvTcpChunk(var conn, 8192) {
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
 			}
@@ -266,7 +325,7 @@ fun ReadHttpBodyComplete(conn: net.TcpStream, resp: http.Response, leftover: Str
 	let body = StringBuilder.New()
 	body.Append(leftover)
 	for {
-		let chunk = match conn.Recv(8192) {
+		let chunk = match RecvTcpChunk(var conn, 8192) {
 			.Ok(c) => c
 			.Err(_) => break
 		}
@@ -277,28 +336,31 @@ fun ReadHttpBodyComplete(conn: net.TcpStream, resp: http.Response, leftover: Str
 }
 
 fun ExecutePlainHttp(spec: HttpRequestSpec, u: http.ParsedUrl) -> http.Response ! LlmError {
-	let ip = match net.ResolveHost(u.host) {
-		.Ok(addr) => addr
-		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e))
+	let addrs = match net.Resolve(u.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
 	}
-	var conn = match net.TcpStream.Connect(ip, u.port) {
+	if addrs.Len() == 0 {
+		return .Err(LlmError.Transport("dns resolve failed: no addresses returned"))
+	}
+	var conn = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], u.port)) {
 		.Ok(c) => c
-		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e))
+		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e.ToString()))
 	}
 	defer {
 		conn.Close()
 	}
 	if spec.timeoutMs > 0 {
-		conn.SetReadTimeoutMs(spec.timeoutMs)
-		conn.SetWriteTimeoutMs(spec.timeoutMs)
+		conn.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
+		conn.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
 	}
 	let wire = FormatHttp11Wire(spec, u)
-	if let .Err(e) = SendAllTcp(conn, wire) {
+	if let .Err(e) = SendAllTcp(var conn, wire) {
 		return .Err(LlmError.Transport("http send failed: " + e))
 	}
-	let pair = try ReadHttpHead(conn)
+	let pair = try ReadHttpHead(var conn)
 	var resp = pair.0
-	let body = try ReadHttpBodyComplete(conn, resp, pair.1)
+	let body = try ReadHttpBodyComplete(var conn, resp, pair.1)
 	resp.body = body
 	.Ok(resp)
 }
@@ -324,30 +386,33 @@ fun FeedSseAndInvoke(var parser: SseParser, var acc: StreamAccumulator, data: St
 }
 
 fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (ChatChunk) -> Unit) -> ChatResponse ! LlmError {
-	let ip = match net.ResolveHost(u.host) {
-		.Ok(addr) => addr
-		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e))
+	let addrs = match net.Resolve(u.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
 	}
-	var conn = match net.TcpStream.Connect(ip, u.port) {
+	if addrs.Len() == 0 {
+		return .Err(LlmError.Transport("dns resolve failed: no addresses returned"))
+	}
+	var conn = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], u.port)) {
 		.Ok(c) => c
-		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e))
+		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e.ToString()))
 	}
 	defer {
 		conn.Close()
 	}
 	if spec.timeoutMs > 0 {
-		conn.SetReadTimeoutMs(spec.timeoutMs)
-		conn.SetWriteTimeoutMs(spec.timeoutMs)
+		conn.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
+		conn.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
 	}
 	let wire = FormatHttp11Wire(spec, u)
-	if let .Err(e) = SendAllTcp(conn, wire) {
+	if let .Err(e) = SendAllTcp(var conn, wire) {
 		return .Err(LlmError.Transport("http send failed: " + e))
 	}
-	let pair = try ReadHttpHead(conn)
+	let pair = try ReadHttpHead(var conn)
 	let resp = pair.0
 	let leftover = pair.1
 	if resp.status < 200 || resp.status >= 300 {
-		let errBody = try ReadHttpBodyComplete(conn, resp, leftover)
+		let errBody = try ReadHttpBodyComplete(var conn, resp, leftover)
 		return .Err(ParseErrorResponse(resp.status, errBody))
 	}
 
@@ -365,7 +430,7 @@ fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (C
 			}
 		}
 		for !dec.done {
-			let rawChunk = match conn.Recv(4096) {
+			let rawChunk = match RecvTcpChunk(var conn, 4096) {
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
 			}
@@ -395,7 +460,7 @@ fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (C
 			if let .Some(need) = hasCl {
 				if readBytes >= need { break }
 			}
-			let rawChunk = match conn.Recv(4096) {
+			let rawChunk = match RecvTcpChunk(var conn, 4096) {
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
 			}
@@ -431,7 +496,7 @@ def Client {
 	pub fun DoRequest(self, spec: HttpRequestSpec) -> http.Response ! LlmError {
 		let u = match http.ParseUrl(spec.url) {
 			.Ok(parsed) => parsed
-			.Err(e) => return .Err(LlmError.InvalidConfig(e))
+			.Err(e) => return .Err(LlmError.InvalidConfig(e.ToString()))
 		}
 		if u.scheme == "https" { return ExecuteHttpsCurl(spec) }
 		ExecutePlainHttp(spec, u)
@@ -465,7 +530,7 @@ def Client {
 		let spec = self.BuildChatHttpRequest(effectiveReq)
 		let u = match http.ParseUrl(spec.url) {
 			.Ok(parsed) => parsed
-			.Err(e) => return .Err(LlmError.InvalidConfig(e))
+			.Err(e) => return .Err(LlmError.InvalidConfig(e.ToString()))
 		}
 		if u.scheme == "http" { return ExecutePlainHttpStream(spec, u, onChunk) }
 		let resp = try ExecuteHttpsCurl(spec)

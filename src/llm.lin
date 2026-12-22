@@ -1207,7 +1207,6 @@ pub fun DecodeChatResponse(raw: String) -> ChatResponse ! LlmError {
 	}
 
 	let usage = match root.Get("usage") {
-
 		.Some(uPtr) => DecodeUsage(*uPtr)
 		.None => Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
 	}
@@ -1260,7 +1259,6 @@ pub fun DecodeEmbeddingResponse(raw: String) -> EmbeddingResponse ! LlmError {
 	}
 
 	let usage = match root.Get("usage") {
-
 		.Some(uPtr) => DecodeUsage(*uPtr)
 		.None => Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
 	}

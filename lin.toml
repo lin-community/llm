@@ -1,7 +1,7 @@
 [package]
 name = "llm"
-version = "0.1.1"
-lin = ">=0.18.0"
+version = "0.1.2"
+lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin OpenAI-compatible LLM HTTP API client with chat completions, tool calling, embeddings, model listing, and SSE streaming."
 description_zh = "纯 Lin 实现的 OpenAI 兼容大语言模型 HTTP 客户端，支持对话补全、工具调用、向量嵌入、模型列表与 SSE 流式解析。"

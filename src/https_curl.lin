@@ -100,12 +100,11 @@ fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
 	cmd.Arg(spec.url)
 
 	let out = match cmd.Output() {
-
 		.Ok(o) => o
 		.Err(e) => return .Err(LlmError.Transport("https: failed to execute curl: " + e.ToString()))
 	}
 
-	if !out.Success() {
+	if !out.IsSuccess() {
 		let detail = out.stderr.Trim()
 		let msg = if detail != "" { "https: curl exited with status " + I64ToString(out.status) + ": " + detail } else { "https: curl exited with status " + I64ToString(out.status) }
 		return .Err(LlmError.Transport(msg))
@@ -113,6 +112,6 @@ fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
 	let finalRaw = UnwrapFinalHttpResponse(out.stdout)
 	match http.ParseResponse(finalRaw) {
 		.Ok(resp) => .Ok(resp)
-		.Err(e) => .Err(LlmError.Parse("https: " + e))
+		.Err(e) => .Err(LlmError.Parse("https: " + e.ToString()))
 	}
 }

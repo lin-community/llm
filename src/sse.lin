@@ -346,11 +346,11 @@ pub fun ParseChatChunk(data: String) -> ChatChunk ! LlmError {
 				choices.Push(ChatChunkChoice{
 					index: idx
 					delta: ChatDelta{
-					role: role
-					content: content
-					reasoningContent: reasoning
-					toolCalls: tcDeltas
-				}
+						role: role
+						content: content
+						reasoningContent: reasoning
+						toolCalls: tcDeltas
+					}
 					finishReason: finishReason
 				})
 				i += 1
@@ -359,7 +359,6 @@ pub fun ParseChatChunk(data: String) -> ChatChunk ! LlmError {
 	}
 
 	let usage: ?Usage = match root.Get("usage") {
-
 		.Some(uPtr) => {
 			if (*uPtr).IsNull() {
 				.None
