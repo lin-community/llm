@@ -1,0 +1,189 @@
+//! Structured LLM errors and OpenAI/Ollama HTTP error response parser.
+
+import std.strings
+
+/// Category of an `LlmError`.
+pub enum LlmErrorKind {
+	/// Non-2xx HTTP response from the LLM API endpoint.
+	Api
+	/// Network, DNS, timeout, or TLS transport failure.
+	Transport
+	/// Malformed JSON, SSE, or HTTP response payload.
+	Parse
+	/// Invalid client or request configuration.
+	InvalidConfig
+}
+
+def LlmErrorKind: Eq, ToString {
+	pub fun Eq(self, other: LlmErrorKind) -> Bool {
+		match self {
+			.Api => match other {
+				.Api => true
+				_ => false
+			}
+			.Transport => match other {
+				.Transport => true
+				_ => false
+			}
+			.Parse => match other {
+				.Parse => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Api => "api"
+			.Transport => "transport"
+			.Parse => "parse"
+			.InvalidConfig => "invalid_config"
+		}
+	}
+}
+
+/// Structured error returned by LLM client operations and response decoders.
+pub struct LlmError {
+	pub kind: LlmErrorKind
+	pub status: I64
+	pub errorType: String
+	pub code: String
+	pub param: String
+	pub message: String
+	pub rawBody: String
+}
+
+def LlmError {
+	/// Constructs an HTTP/API error with OpenAI error fields.
+	pub fun Api(status: I64, errorType: String, code: String, param: String, message: String, rawBody: String) -> LlmError {
+		LlmError{
+			kind: .Api
+			status: status
+			errorType: errorType
+			code: code
+			param: param
+			message: message
+			rawBody: rawBody
+		}
+	}
+
+	/// Constructs a transport-layer error (connect/DNS/timeout/TLS).
+	pub fun Transport(message: String) -> LlmError {
+		LlmError{
+			kind: .Transport
+			status: 0
+			errorType: ""
+			code: ""
+			param: ""
+			message: message
+			rawBody: ""
+		}
+	}
+
+	/// Constructs a JSON/SSE/HTTP payload parsing error.
+	pub fun Parse(message: String) -> LlmError {
+		LlmError{
+			kind: .Parse
+			status: 0
+			errorType: ""
+			code: ""
+			param: ""
+			message: message
+			rawBody: ""
+		}
+	}
+
+	/// Constructs a configuration validation error.
+	pub fun InvalidConfig(message: String) -> LlmError {
+		LlmError{
+			kind: .InvalidConfig
+			status: 0
+			errorType: ""
+			code: ""
+			param: ""
+			message: message
+			rawBody: ""
+		}
+	}
+
+	/// Returns `true` if this error indicates a rate-limit condition (`429` or `rate_limit_exceeded`).
+	pub fun IsRateLimit(self) -> Bool {
+		self.status == 429 || self.code == "rate_limit_exceeded"
+	}
+
+	/// Returns `true` if this error indicates an authentication or permission failure (`401` / `403`).
+	pub fun IsAuthError(self) -> Bool {
+		self.status == 401 || self.status == 403
+	}
+
+	/// Returns `true` if the failure is typically transient (`429`, `5xx`, or transport failure).
+	pub fun IsRetryable(self) -> Bool {
+		if self.kind == .Transport { return true }
+		self.status == 429 || self.status >= 500 && self.status < 600
+	}
+
+	/// Formats a concise diagnostic summary of this error.
+	pub fun Format(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("llm(")
+		sb.Append(self.kind.ToString())
+		if self.status > 0 {
+			sb.Append(" ")
+			sb.AppendI64(self.status)
+		}
+		if self.errorType != "" {
+			sb.Append(" ")
+			sb.Append(self.errorType)
+		}
+		if self.code != "" {
+			sb.Append("/")
+			sb.Append(self.code)
+		}
+		sb.Append("): ")
+		sb.Append(self.message)
+		sb.Build()
+	}
+}
+
+def LlmError: ToString {
+	pub fun ToString(self) -> String {
+		self.Format()
+	}
+}
+
+/// Parses a non-2xx HTTP response body into a structured `LlmError`.
+///
+/// Supports standard OpenAI `{"error":{"message":...,"type":...,"param":...,"code":...}}`
+/// envelopes, simple `{"error":"..."}` envelopes (e.g. Ollama), and plain-text fallbacks.
+pub fun ParseErrorResponse(status: I64, body: String) -> LlmError {
+	let trimmed = body.Trim()
+	if trimmed != "" {
+		if let .Ok(rootPtr) = ParseJson(trimmed) {
+			let root = *rootPtr
+			if let .Some(errPtr) = root.Get("error") {
+				let errVal = *errPtr
+				match errVal {
+					.Obj(_) => {
+						let msg = JFieldStr(errVal, "message", "HTTP " + status.ToString())
+						let etype = JFieldStr(errVal, "type", "")
+						let code = JFieldStr(errVal, "code", "")
+						let param = JFieldStr(errVal, "param", "")
+						return LlmError.Api(status, etype, code, param, msg, body)
+					}
+					.Str(s) => {
+						return LlmError.Api(status, "", "", "", s, body)
+					}
+					_ => {}
+				}
+			}
+			let topMsg = JFieldStr(root, "message", "")
+			if topMsg != "" { return LlmError.Api(status, "", "", "", topMsg, body) }
+		}
+	}
+	let fallback = if trimmed != "" { trimmed } else { "HTTP " + status.ToString() }
+	LlmError.Api(status, "", "", "", fallback, body)
+}

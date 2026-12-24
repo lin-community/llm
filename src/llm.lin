@@ -19,201 +19,6 @@ pub const OLLAMA_BASE_URL: String = "http://127.0.0.1:11434/v1"
 /// Default HTTP request timeout in milliseconds (60 seconds).
 pub const DEFAULT_TIMEOUT_MS: I64 = 60000
 
-// --- Errors ---
-
-/// Category of an `LlmError`.
-pub enum LlmErrorKind {
-	/// Non-2xx HTTP response from the LLM API endpoint.
-	Api
-	/// Network, DNS, timeout, or TLS transport failure.
-	Transport
-	/// Malformed JSON, SSE, or HTTP response payload.
-	Parse
-	/// Invalid client or request configuration.
-	InvalidConfig
-}
-
-def LlmErrorKind: Eq, ToString {
-	pub fun Eq(self, other: LlmErrorKind) -> Bool {
-		match self {
-			.Api => match other {
-				.Api => true
-				_ => false
-			}
-			.Transport => match other {
-				.Transport => true
-				_ => false
-			}
-			.Parse => match other {
-				.Parse => true
-				_ => false
-			}
-			.InvalidConfig => match other {
-				.InvalidConfig => true
-				_ => false
-			}
-		}
-	}
-
-	pub fun ToString(self) -> String {
-		match self {
-			.Api => "api"
-			.Transport => "transport"
-			.Parse => "parse"
-			.InvalidConfig => "invalid_config"
-		}
-	}
-}
-
-/// Structured error returned by LLM client operations and response decoders.
-pub struct LlmError {
-	pub kind: LlmErrorKind
-	pub status: I64
-	pub errorType: String
-	pub code: String
-	pub param: String
-	pub message: String
-	pub rawBody: String
-}
-
-def LlmError {
-	/// Constructs an HTTP/API error with OpenAI error fields.
-	pub fun Api(status: I64, errorType: String, code: String, param: String, message: String, rawBody: String) -> LlmError {
-		LlmError{
-			kind: .Api
-			status: status
-			errorType: errorType
-			code: code
-			param: param
-			message: message
-			rawBody: rawBody
-		}
-	}
-
-	/// Constructs a transport-layer error (connect/DNS/timeout/TLS).
-
-	pub fun Transport(message: String) -> LlmError {
-		LlmError{
-			kind: .Transport
-			status: 0
-			errorType: ""
-			code: ""
-			param: ""
-			message: message
-			rawBody: ""
-		}
-	}
-
-	/// Constructs a JSON/SSE/HTTP payload parsing error.
-
-	pub fun Parse(message: String) -> LlmError {
-		LlmError{
-			kind: .Parse
-			status: 0
-			errorType: ""
-			code: ""
-			param: ""
-			message: message
-			rawBody: ""
-		}
-	}
-
-	/// Constructs a configuration validation error.
-
-	pub fun InvalidConfig(message: String) -> LlmError {
-		LlmError{
-			kind: .InvalidConfig
-			status: 0
-			errorType: ""
-			code: ""
-			param: ""
-			message: message
-			rawBody: ""
-		}
-	}
-
-	/// Returns `true` if this error indicates a rate-limit condition (`429` or `rate_limit_exceeded`).
-
-	pub fun IsRateLimit(self) -> Bool {
-		self.status == 429 || self.code == "rate_limit_exceeded"
-	}
-
-	/// Returns `true` if this error indicates an authentication or permission failure (`401` / `403`).
-
-	pub fun IsAuthError(self) -> Bool {
-		self.status == 401 || self.status == 403
-	}
-
-	/// Returns `true` if the failure is typically transient (`429`, `5xx`, or transport failure).
-
-	pub fun IsRetryable(self) -> Bool {
-		if self.kind == .Transport { return true }
-		self.status == 429 || self.status >= 500 && self.status < 600
-	}
-
-	/// Formats a concise diagnostic summary of this error.
-
-	pub fun Format(self) -> String {
-		let sb = StringBuilder.New()
-		sb.Append("llm(")
-		sb.Append(self.kind.ToString())
-		if self.status > 0 {
-			sb.Append(" ")
-			sb.AppendI64(self.status)
-		}
-		if self.errorType != "" {
-			sb.Append(" ")
-			sb.Append(self.errorType)
-		}
-		if self.code != "" {
-			sb.Append("/")
-			sb.Append(self.code)
-		}
-		sb.Append("): ")
-		sb.Append(self.message)
-		sb.Build()
-	}
-}
-
-def LlmError: ToString {
-	pub fun ToString(self) -> String {
-		self.Format()
-	}
-}
-
-/// Parses a non-2xx HTTP response body into a structured `LlmError`.
-///
-/// Supports standard OpenAI `{"error":{"message":...,"type":...,"param":...,"code":...}}`
-/// envelopes, simple `{"error":"..."}` envelopes (e.g. Ollama), and plain-text fallbacks.
-pub fun ParseErrorResponse(status: I64, body: String) -> LlmError {
-	let trimmed = body.Trim()
-	if trimmed != "" {
-		if let .Ok(rootPtr) = ParseJson(trimmed) {
-			let root = *rootPtr
-			if let .Some(errPtr) = root.Get("error") {
-				let errVal = *errPtr
-				match errVal {
-					.Obj(_) => {
-						let msg = JFieldStr(errVal, "message", "HTTP " + I64ToString(status))
-						let etype = JFieldStr(errVal, "type", "")
-						let code = JFieldStr(errVal, "code", "")
-						let param = JFieldStr(errVal, "param", "")
-						return LlmError.Api(status, etype, code, param, msg, body)
-					}
-					.Str(s) => {
-						return LlmError.Api(status, "", "", "", s, body)
-					}
-					_ => {}
-				}
-			}
-			let topMsg = JFieldStr(root, "message", "")
-			if topMsg != "" { return LlmError.Api(status, "", "", "", topMsg, body) }
-		}
-	}
-	let fallback = if trimmed != "" { trimmed } else { "HTTP " + I64ToString(status) }
-	LlmError.Api(status, "", "", "", fallback, body)
-}
-
 // --- Configuration & Client ---
 
 fun SanitizeHeaderValue(v: String) -> String {
@@ -260,37 +65,31 @@ def ClientConfig {
 	}
 
 	/// Creates a configuration targeting the official OpenAI API (`https://api.openai.com/v1`).
-
 	pub fun OpenAI(apiKey: String) -> ClientConfig {
 		ClientConfig.New(OPENAI_BASE_URL, apiKey)
 	}
 
 	/// Creates a configuration targeting the DeepSeek API (`https://api.deepseek.com/v1`).
-
 	pub fun DeepSeek(apiKey: String) -> ClientConfig {
 		ClientConfig.New(DEEPSEEK_BASE_URL, apiKey)
 	}
 
 	/// Creates a configuration targeting a local Ollama server (`http://127.0.0.1:11434/v1`).
-
 	pub fun Ollama() -> ClientConfig {
 		ClientConfig.New(OLLAMA_BASE_URL, "")
 	}
 
 	/// Creates a configuration targeting an Ollama server at a custom `baseUrl`.
-
 	pub fun OllamaAt(baseUrl: String) -> ClientConfig {
 		ClientConfig.New(baseUrl, "")
 	}
 
 	/// Creates a configuration targeting any custom OpenAI-compatible endpoint.
-
 	pub fun Custom(baseUrl: String, apiKey: String) -> ClientConfig {
 		ClientConfig.New(baseUrl, apiKey)
 	}
 
 	/// Returns a copy with `organization` set (`OpenAI-Organization` header).
-
 	pub fun WithOrganization(self, org: String) -> ClientConfig {
 		var next = self
 		next.extraHeaders = CloneHeaders(self.extraHeaders)
@@ -299,7 +98,6 @@ def ClientConfig {
 	}
 
 	/// Returns a copy with `timeoutMs` set.
-
 	pub fun WithTimeoutMs(self, timeoutMs: I64) -> ClientConfig {
 		var next = self
 		next.extraHeaders = CloneHeaders(self.extraHeaders)
@@ -308,7 +106,6 @@ def ClientConfig {
 	}
 
 	/// Returns a copy with an additional HTTP header `key: value`.
-
 	pub fun WithHeader(self, key: String, value: String) -> ClientConfig {
 		var next = self
 		let hdrs = CloneHeaders(self.extraHeaders)
@@ -318,7 +115,6 @@ def ClientConfig {
 	}
 
 	/// Returns `baseUrl` trimmed of surrounding whitespace and trailing `/` slashes.
-
 	pub fun NormalizedBaseUrl(self) -> String {
 		var s = self.baseUrl.Trim()
 		for s.Len() > 0 && s.ByteAt(s.Len() - 1) == b'/' {
@@ -328,7 +124,6 @@ def ClientConfig {
 	}
 
 	/// Builds the full URL for an API `path` (e.g. `"/chat/completions"`).
-
 	pub fun EndpointUrl(self, path: String) -> String {
 		let base = self.NormalizedBaseUrl()
 		var p = path.Trim()
@@ -341,7 +136,6 @@ def ClientConfig {
 	}
 
 	/// Builds the HTTP request headers including authorization, organization, and `extraHeaders`.
-
 	pub fun BuildHeaders(self, accept: String, hasBody: Bool) -> Map[String, String] {
 		let hdrs: Map[String, String] = [:]
 		if hasBody {
@@ -387,49 +181,41 @@ def Client {
 	}
 
 	/// Creates a client configured for OpenAI.
-
 	pub fun OpenAI(apiKey: String) -> Client {
 		Client.New(ClientConfig.OpenAI(apiKey))
 	}
 
 	/// Creates a client configured for DeepSeek.
-
 	pub fun DeepSeek(apiKey: String) -> Client {
 		Client.New(ClientConfig.DeepSeek(apiKey))
 	}
 
 	/// Creates a client configured for a local Ollama server.
-
 	pub fun Ollama() -> Client {
 		Client.New(ClientConfig.Ollama())
 	}
 
 	/// Creates a client configured for a custom OpenAI-compatible endpoint.
-
 	pub fun Custom(baseUrl: String, apiKey: String) -> Client {
 		Client.New(ClientConfig.Custom(baseUrl, apiKey))
 	}
 
 	/// Returns the normalized `/chat/completions` endpoint URL.
-
 	pub fun ChatUrl(self) -> String {
 		self.config.EndpointUrl("/chat/completions")
 	}
 
 	/// Returns the normalized `/embeddings` endpoint URL.
-
 	pub fun EmbeddingsUrl(self) -> String {
 		self.config.EndpointUrl("/embeddings")
 	}
 
 	/// Returns the normalized `/models` endpoint URL.
-
 	pub fun ModelsUrl(self) -> String {
 		self.config.EndpointUrl("/models")
 	}
 
 	/// Builds the HTTP request specification for a chat completion request.
-
 	pub fun BuildChatHttpRequest(self, req: ChatRequest) -> HttpRequestSpec {
 		let accept = if req.stream { "text/event-stream" } else { "application/json" }
 		HttpRequestSpec{
@@ -442,7 +228,6 @@ def Client {
 	}
 
 	/// Builds the HTTP request specification for an embeddings request.
-
 	pub fun BuildEmbeddingsHttpRequest(self, req: EmbeddingRequest) -> HttpRequestSpec {
 		HttpRequestSpec{
 			method: "POST"
@@ -454,7 +239,6 @@ def Client {
 	}
 
 	/// Builds the HTTP request specification for listing models.
-
 	pub fun BuildListModelsHttpRequest(self) -> HttpRequestSpec {
 		HttpRequestSpec{
 			method: "GET"
@@ -464,840 +248,4 @@ def Client {
 			timeoutMs: self.config.timeoutMs
 		}
 	}
-}
-
-// --- Tool Definitions & Calls ---
-
-/// Function schema embedded inside a `ToolDef`.
-pub struct ToolFunction {
-	pub name: String
-	pub description: String
-	pub parametersJson: String
-}
-
-/// Tool definition passed in `ChatRequest.tools`.
-pub struct ToolDef {
-	pub kind: String
-	pub function: ToolFunction
-}
-
-def ToolDef {
-	/// Creates a `"function"` tool definition with a raw JSON Schema `parametersJson` object.
-	pub fun Function(name: String, description: String, parametersJson: String) -> ToolDef {
-		ToolDef{
-			kind: "function"
-			function: ToolFunction{ name: name; description: description; parametersJson: parametersJson }
-		}
-	}
-}
-
-/// Function name and JSON arguments string inside a `ToolCall`.
-pub struct ToolCallFunction {
-	pub name: String
-	pub arguments: String
-}
-
-/// Model-emitted tool invocation inside an assistant `ChatMessage`.
-pub struct ToolCall {
-	pub id: String
-	pub kind: String
-	pub function: ToolCallFunction
-}
-
-def ToolCall {
-	/// Creates a `"function"` tool call.
-	pub fun Function(id: String, name: String, arguments: String) -> ToolCall {
-		ToolCall{
-			id: id
-			kind: "function"
-			function: ToolCallFunction{ name: name; arguments: arguments }
-		}
-	}
-}
-
-// --- Chat Messages & Request/Response ---
-
-/// A message in a chat conversation (`system`, `user`, `assistant`, or `tool`).
-pub struct ChatMessage {
-	pub role: String
-	pub content: String
-	pub name: String
-	pub toolCalls: List[ToolCall]
-	pub toolCallId: String
-}
-
-def ChatMessage {
-	/// Creates a `system` role message.
-	pub fun System(content: String) -> ChatMessage {
-		ChatMessage{
-			role: "system"
-			content: content
-			name: ""
-			toolCalls: []
-			toolCallId: ""
-		}
-	}
-
-	/// Creates a `user` role message.
-
-	pub fun User(content: String) -> ChatMessage {
-		ChatMessage{
-			role: "user"
-			content: content
-			name: ""
-			toolCalls: []
-			toolCallId: ""
-		}
-	}
-
-	/// Creates an `assistant` role message.
-
-	pub fun Assistant(content: String) -> ChatMessage {
-		ChatMessage{
-			role: "assistant"
-			content: content
-			name: ""
-			toolCalls: []
-			toolCallId: ""
-		}
-	}
-
-	/// Creates an `assistant` message carrying tool calls.
-
-	pub fun AssistantToolCalls(content: String, toolCalls: List[ToolCall]) -> ChatMessage {
-		ChatMessage{
-			role: "assistant"
-			content: content
-			name: ""
-			toolCalls: toolCalls
-			toolCallId: ""
-		}
-	}
-
-	/// Creates a `tool` role response message referencing `toolCallId`.
-
-	pub fun Tool(toolCallId: String, content: String) -> ChatMessage {
-		ChatMessage{
-			role: "tool"
-			content: content
-			name: ""
-			toolCalls: []
-			toolCallId: toolCallId
-		}
-	}
-
-	/// Returns a copy with optional participant/function `name` set.
-
-	pub fun WithName(self, name: String) -> ChatMessage {
-		var next = self
-		next.name = name
-		next
-	}
-}
-
-/// Output format constraint (`text`, `json_object`, or `json_schema`).
-pub struct ResponseFormat {
-	pub kind: String
-	pub schemaName: String
-	pub schemaJson: String
-	pub strict: Bool
-}
-
-def ResponseFormat {
-	/// Default plain-text output format (`{"type":"text"}`).
-	pub fun Text() -> ResponseFormat {
-		ResponseFormat{
-			kind: "text"
-			schemaName: ""
-			schemaJson: ""
-			strict: false
-		}
-	}
-
-	/// JSON mode (`{"type":"json_object"}`).
-
-	pub fun JsonObject() -> ResponseFormat {
-		ResponseFormat{
-			kind: "json_object"
-			schemaName: ""
-			schemaJson: ""
-			strict: false
-		}
-	}
-
-	/// Structured Outputs JSON Schema mode (`{"type":"json_schema","json_schema":...}`).
-
-	pub fun JsonSchema(name: String, schemaJson: String, strict: Bool) -> ResponseFormat {
-		ResponseFormat{
-			kind: "json_schema"
-			schemaName: name
-			schemaJson: schemaJson
-			strict: strict
-		}
-	}
-}
-
-/// Request payload for `POST /chat/completions`.
-pub struct ChatRequest {
-	pub model: String
-	pub messages: List[ChatMessage]
-	pub temperature: ?F64
-	pub topP: ?F64
-	pub maxTokens: ?I64
-	pub stop: List[String]
-	pub stream: Bool
-	pub tools: List[ToolDef]
-	pub responseFormat: ?ResponseFormat
-}
-
-def ChatRequest {
-	/// Creates a minimal chat completion request with `model` and `messages`.
-	pub fun New(model: String, messages: List[ChatMessage]) -> ChatRequest {
-		ChatRequest{
-			model: model
-			messages: messages
-			temperature: .None
-			topP: .None
-			maxTokens: .None
-			stop: []
-			stream: false
-			tools: []
-			responseFormat: .None
-		}
-	}
-
-	/// Returns a copy with sampling `temperature` set.
-
-	pub fun WithTemperature(self, v: F64) -> ChatRequest {
-		var next = self
-		next.temperature = .Some(v)
-		next
-	}
-
-	/// Returns a copy with nucleus sampling `top_p` set.
-
-	pub fun WithTopP(self, v: F64) -> ChatRequest {
-		var next = self
-		next.topP = .Some(v)
-		next
-	}
-
-	/// Returns a copy with `max_tokens` set.
-
-	pub fun WithMaxTokens(self, n: I64) -> ChatRequest {
-		var next = self
-		next.maxTokens = .Some(n)
-		next
-	}
-
-	/// Returns a copy with `stop` sequences set.
-
-	pub fun WithStop(self, stop: List[String]) -> ChatRequest {
-		var next = self
-		next.stop = stop
-		next
-	}
-
-	/// Returns a copy with `stream` enabled or disabled.
-
-	pub fun WithStream(self, enabled: Bool) -> ChatRequest {
-		var next = self
-		next.stream = enabled
-		next
-	}
-
-	/// Returns a copy with function `tools` set.
-
-	pub fun WithTools(self, tools: List[ToolDef]) -> ChatRequest {
-		var next = self
-		next.tools = tools
-		next
-	}
-
-	/// Returns a copy with `response_format` set.
-
-	pub fun WithResponseFormat(self, fmt: ResponseFormat) -> ChatRequest {
-		var next = self
-		next.responseFormat = .Some(fmt)
-		next
-	}
-
-	/// Serializes this chat request to compact JSON.
-
-	pub fun ToJson(self) -> String {
-		EncodeChatRequest(self)
-	}
-}
-
-/// Token usage statistics returned by chat and embedding endpoints.
-pub struct Usage {
-	pub promptTokens: I64
-	pub completionTokens: I64
-	pub totalTokens: I64
-}
-
-/// A single completion choice inside `ChatResponse`.
-pub struct ChatChoice {
-	pub index: I64
-	pub message: ChatMessage
-	pub finishReason: String
-}
-
-/// Response payload from `POST /chat/completions`.
-pub struct ChatResponse {
-	pub id: String
-	pub object: String
-	pub created: I64
-	pub model: String
-	pub choices: List[ChatChoice]
-	pub usage: Usage
-}
-
-def ChatResponse {
-	/// Returns the text content of the first choice, or `""` when `choices` is empty.
-	pub fun FirstContent(self) -> String {
-		if self.choices.Len() == 0 { return "" }
-		self.choices[0].message.content
-	}
-
-	/// Returns the `ChatMessage` of the first choice, or `.None` when `choices` is empty.
-
-	pub fun FirstMessage(self) -> ?ChatMessage {
-		if self.choices.Len() == 0 { return .None }
-		.Some(self.choices[0].message)
-	}
-
-	/// Returns the tool calls of the first choice, or an empty list when absent.
-
-	pub fun FirstToolCalls(self) -> List[ToolCall] {
-		if self.choices.Len() == 0 { return [] }
-		self.choices[0].message.toolCalls
-	}
-
-	/// Returns the `finish_reason` of the first choice, or `""` when `choices` is empty.
-
-	pub fun FirstFinishReason(self) -> String {
-		if self.choices.Len() == 0 { return "" }
-		self.choices[0].finishReason
-	}
-
-	/// Parses a `ChatResponse` from a JSON string.
-
-	pub fun FromJson(raw: String) -> ChatResponse ! LlmError {
-		DecodeChatResponse(raw)
-	}
-}
-
-// --- Embeddings ---
-
-/// Request payload for `POST /embeddings`.
-pub struct EmbeddingRequest {
-	pub model: String
-	pub input: List[String]
-	pub encodingFormat: String
-	pub dimensions: ?I64
-}
-
-def EmbeddingRequest {
-	/// Creates an embedding request for a single input string.
-	pub fun Single(model: String, text: String) -> EmbeddingRequest {
-		let items: List[String] = [text]
-		EmbeddingRequest{
-			model: model
-			input: items
-			encodingFormat: ""
-			dimensions: .None
-		}
-	}
-
-	/// Creates an embedding request for a batch of input strings.
-
-	pub fun Batch(model: String, texts: List[String]) -> EmbeddingRequest {
-		EmbeddingRequest{
-			model: model
-			input: texts
-			encodingFormat: ""
-			dimensions: .None
-		}
-	}
-
-	/// Returns a copy with output vector `dimensions` set.
-
-	pub fun WithDimensions(self, dims: I64) -> EmbeddingRequest {
-		var next = self
-		next.dimensions = .Some(dims)
-		next
-	}
-
-	/// Returns a copy with `encoding_format` set (e.g. `"float"`).
-
-	pub fun WithEncodingFormat(self, fmt: String) -> EmbeddingRequest {
-		var next = self
-		next.encodingFormat = fmt
-		next
-	}
-
-	/// Serializes this embedding request to compact JSON.
-
-	pub fun ToJson(self) -> String {
-		EncodeEmbeddingRequest(self)
-	}
-}
-
-/// A single embedding vector item inside `EmbeddingResponse`.
-pub struct EmbeddingItem {
-	pub index: I64
-	pub embedding: List[F64]
-}
-
-/// Response payload from `POST /embeddings`.
-pub struct EmbeddingResponse {
-	pub object: String
-	pub model: String
-	pub data: List[EmbeddingItem]
-	pub usage: Usage
-}
-
-def EmbeddingResponse {
-	/// Returns the first embedding vector, or an empty list if `data` is empty.
-	pub fun FirstEmbedding(self) -> List[F64] {
-		if self.data.Len() == 0 { return [] }
-		self.data[0].embedding
-	}
-
-	/// Parses an `EmbeddingResponse` from a JSON string.
-
-	pub fun FromJson(raw: String) -> EmbeddingResponse ! LlmError {
-		DecodeEmbeddingResponse(raw)
-	}
-}
-
-// --- Models ---
-
-/// Metadata for a single model returned by `GET /models`.
-pub struct ModelInfo {
-	pub id: String
-	pub object: String
-	pub created: I64
-	pub ownedBy: String
-}
-
-/// Response payload from `GET /models`.
-pub struct ListModelsResponse {
-	pub object: String
-	pub data: List[ModelInfo]
-}
-
-def ListModelsResponse {
-	/// Returns the list of model IDs from `data`.
-	pub fun ModelIds(self) -> List[String] {
-		let ids: List[String] = []
-		var i = 0
-		for i < self.data.Len() {
-			ids.Push(self.data[i].id)
-			i += 1
-		}
-		ids
-	}
-
-	/// Parses a `ListModelsResponse` from a JSON string.
-
-	pub fun FromJson(raw: String) -> ListModelsResponse ! LlmError {
-		DecodeListModelsResponse(raw)
-	}
-}
-
-// --- JSON Serialization ---
-
-fun WriteToolCall(sb: StringBuilder, tc: ToolCall) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "id")
-	AppendJsonString(sb, tc.id)
-	AppendJsonKey(sb, var needComma, "type")
-	let kind = if tc.kind == "" { "function" } else { tc.kind }
-	AppendJsonString(sb, kind)
-	AppendJsonKey(sb, var needComma, "function")
-	sb.Append("{\"name\":")
-	AppendJsonString(sb, tc.function.name)
-	sb.Append(",\"arguments\":")
-	AppendJsonString(sb, tc.function.arguments)
-	sb.Append("}}")
-}
-
-fun WriteChatMessage(sb: StringBuilder, msg: ChatMessage) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "role")
-	AppendJsonString(sb, msg.role)
-	AppendJsonKey(sb, var needComma, "content")
-	if msg.role == "assistant" && msg.content == "" && msg.toolCalls.Len() > 0 {
-		sb.Append("null")
-	} else {
-		AppendJsonString(sb, msg.content)
-	}
-	if msg.name != "" {
-		AppendJsonKey(sb, var needComma, "name")
-		AppendJsonString(sb, msg.name)
-	}
-	if msg.toolCallId != "" {
-		AppendJsonKey(sb, var needComma, "tool_call_id")
-		AppendJsonString(sb, msg.toolCallId)
-	}
-	if msg.toolCalls.Len() > 0 {
-		AppendJsonKey(sb, var needComma, "tool_calls")
-		sb.Append("[")
-		var i = 0
-		for i < msg.toolCalls.Len() {
-			if i > 0 {
-				sb.AppendByte(b',')
-			}
-			WriteToolCall(sb, msg.toolCalls[i])
-			i += 1
-		}
-		sb.Append("]")
-	}
-	sb.Append("}")
-}
-
-fun WriteToolDef(sb: StringBuilder, td: ToolDef) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "type")
-	let kind = if td.kind == "" { "function" } else { td.kind }
-	AppendJsonString(sb, kind)
-	AppendJsonKey(sb, var needComma, "function")
-	sb.Append("{")
-	var fnComma = false
-	AppendJsonKey(sb, var fnComma, "name")
-	AppendJsonString(sb, td.function.name)
-	if td.function.description != "" {
-		AppendJsonKey(sb, var fnComma, "description")
-		AppendJsonString(sb, td.function.description)
-	}
-	let rawParams = td.function.parametersJson.Trim()
-	AppendJsonKey(sb, var fnComma, "parameters")
-	if rawParams == "" {
-		sb.Append("{}")
-	} else {
-		sb.Append(rawParams)
-	}
-	sb.Append("}}")
-}
-
-fun WriteResponseFormat(sb: StringBuilder, fmt: ResponseFormat) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "type")
-	let kind = if fmt.kind == "" { "text" } else { fmt.kind }
-	AppendJsonString(sb, kind)
-	if kind == "json_schema" {
-		AppendJsonKey(sb, var needComma, "json_schema")
-		sb.Append("{")
-		var sComma = false
-		AppendJsonKey(sb, var sComma, "name")
-		AppendJsonString(sb, fmt.schemaName)
-		AppendJsonKey(sb, var sComma, "strict")
-		sb.AppendBool(fmt.strict)
-		AppendJsonKey(sb, var sComma, "schema")
-		let rawSchema = fmt.schemaJson.Trim()
-		if rawSchema == "" {
-			sb.Append("{}")
-		} else {
-			sb.Append(rawSchema)
-		}
-		sb.Append("}")
-	}
-	sb.Append("}")
-}
-
-/// Serializes a `ChatRequest` into an OpenAI-compatible JSON payload.
-pub fun EncodeChatRequest(req: ChatRequest) -> String {
-	let sb = StringBuilder.New()
-	sb.Append("{")
-	var needComma = false
-
-	AppendJsonKey(sb, var needComma, "model")
-	AppendJsonString(sb, req.model)
-
-	AppendJsonKey(sb, var needComma, "messages")
-	sb.Append("[")
-	var mi = 0
-	for mi < req.messages.Len() {
-		if mi > 0 {
-			sb.AppendByte(b',')
-		}
-		WriteChatMessage(sb, req.messages[mi])
-		mi += 1
-	}
-	sb.Append("]")
-
-	if let .Some(temp) = req.temperature {
-		AppendJsonKey(sb, var needComma, "temperature")
-		sb.AppendF64(temp)
-	}
-	if let .Some(topP) = req.topP {
-		AppendJsonKey(sb, var needComma, "top_p")
-		sb.AppendF64(topP)
-	}
-	if let .Some(maxTok) = req.maxTokens {
-		AppendJsonKey(sb, var needComma, "max_tokens")
-		sb.AppendI64(maxTok)
-	}
-	if req.stop.Len() > 0 {
-		AppendJsonKey(sb, var needComma, "stop")
-		sb.Append("[")
-		var si = 0
-		for si < req.stop.Len() {
-			if si > 0 {
-				sb.AppendByte(b',')
-			}
-			AppendJsonString(sb, req.stop[si])
-			si += 1
-		}
-		sb.Append("]")
-	}
-	if req.stream {
-		AppendJsonKey(sb, var needComma, "stream")
-		sb.Append("true")
-	}
-	if req.tools.Len() > 0 {
-		AppendJsonKey(sb, var needComma, "tools")
-		sb.Append("[")
-		var ti = 0
-		for ti < req.tools.Len() {
-			if ti > 0 {
-				sb.AppendByte(b',')
-			}
-			WriteToolDef(sb, req.tools[ti])
-			ti += 1
-		}
-		sb.Append("]")
-	}
-	if let .Some(fmt) = req.responseFormat {
-		AppendJsonKey(sb, var needComma, "response_format")
-		WriteResponseFormat(sb, fmt)
-	}
-
-	sb.Append("}")
-	sb.Build()
-}
-
-/// Serializes an `EmbeddingRequest` into an OpenAI-compatible JSON payload.
-pub fun EncodeEmbeddingRequest(req: EmbeddingRequest) -> String {
-	let sb = StringBuilder.New()
-	sb.Append("{")
-	var needComma = false
-
-	AppendJsonKey(sb, var needComma, "model")
-	AppendJsonString(sb, req.model)
-
-	AppendJsonKey(sb, var needComma, "input")
-	if req.input.Len() == 1 {
-		AppendJsonString(sb, req.input[0])
-	} else {
-		sb.Append("[")
-		var i = 0
-		for i < req.input.Len() {
-			if i > 0 {
-				sb.AppendByte(b',')
-			}
-			AppendJsonString(sb, req.input[i])
-			i += 1
-		}
-		sb.Append("]")
-	}
-
-	if req.encodingFormat != "" {
-		AppendJsonKey(sb, var needComma, "encoding_format")
-		AppendJsonString(sb, req.encodingFormat)
-	}
-	if let .Some(dims) = req.dimensions {
-		AppendJsonKey(sb, var needComma, "dimensions")
-		sb.AppendI64(dims)
-	}
-
-	sb.Append("}")
-	sb.Build()
-}
-
-// --- JSON Deserialization ---
-
-fun DecodeUsage(obj: JVal) -> Usage {
-	Usage{
-		promptTokens: JFieldI64(obj, "prompt_tokens", 0)
-		completionTokens: JFieldI64(obj, "completion_tokens", 0)
-		totalTokens: JFieldI64(obj, "total_tokens", 0)
-	}
-}
-
-fun DecodeToolCalls(arrVal: JVal) -> List[ToolCall] {
-	let out: List[ToolCall] = []
-	let items = match arrVal.AsArr() {
-		.Some(list) => list
-		.None => return out
-	}
-	var i = 0
-	for i < items.Len() {
-		let item = *items[i]
-		let id = JFieldStr(item, "id", "")
-		let kind = JFieldStr(item, "type", "function")
-		var fnName = ""
-		var fnArgs = ""
-		if let .Some(fnPtr) = item.Get("function") {
-			let fnObj = *fnPtr
-			fnName = JFieldStr(fnObj, "name", "")
-			fnArgs = JFieldStr(fnObj, "arguments", "")
-		}
-		out.Push(ToolCall{
-			id: id
-			kind: kind
-			function: ToolCallFunction{ name: fnName; arguments: fnArgs }
-		})
-		i += 1
-	}
-	out
-}
-
-fun DecodeChatMessage(obj: JVal) -> ChatMessage {
-	let role = JFieldStr(obj, "role", "")
-	let content = JFieldStr(obj, "content", "")
-	let name = JFieldStr(obj, "name", "")
-	let toolCallId = JFieldStr(obj, "tool_call_id", "")
-	let toolCalls: List[ToolCall] = match obj.Get("tool_calls") {
-		.Some(tcPtr) => DecodeToolCalls(*tcPtr)
-		.None => []
-	}
-	ChatMessage{
-		role: role
-		content: content
-		name: name
-		toolCalls: toolCalls
-		toolCallId: toolCallId
-	}
-}
-
-/// Parses a `ChatResponse` from an OpenAI-compatible JSON string.
-pub fun DecodeChatResponse(raw: String) -> ChatResponse ! LlmError {
-	let rootPtr = match ParseJson(raw) {
-		.Ok(v) => v
-		.Err(e) => return .Err(LlmError.Parse("chat response: " + e))
-	}
-	let root = *rootPtr
-	if let .None = root.AsObj() {
-		return .Err(LlmError.Parse("chat response: expected JSON object"))
-	}
-
-	let choices: List[ChatChoice] = []
-	if let .Some(chPtr) = root.Get("choices") {
-		if let .Some(chItems) = (*chPtr).AsArr() {
-			var i = 0
-			for i < chItems.Len() {
-				let cObj = *chItems[i]
-				let idx = JFieldI64(cObj, "index", i)
-				let finishReason = JFieldStr(cObj, "finish_reason", "")
-				let msg = match cObj.Get("message") {
-					.Some(mPtr) => DecodeChatMessage(*mPtr)
-					.None => ChatMessage.Assistant("")
-				}
-				choices.Push(ChatChoice{ index: idx; message: msg; finishReason: finishReason })
-				i += 1
-			}
-		}
-	}
-
-	let usage = match root.Get("usage") {
-		.Some(uPtr) => DecodeUsage(*uPtr)
-		.None => Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
-	}
-
-	.Ok(ChatResponse{
-		id: JFieldStr(root, "id", "")
-		object: JFieldStr(root, "object", "")
-		created: JFieldI64(root, "created", 0)
-		model: JFieldStr(root, "model", "")
-		choices: choices
-		usage: usage
-	})
-}
-
-/// Parses an `EmbeddingResponse` from an OpenAI-compatible JSON string.
-pub fun DecodeEmbeddingResponse(raw: String) -> EmbeddingResponse ! LlmError {
-	let rootPtr = match ParseJson(raw) {
-		.Ok(v) => v
-		.Err(e) => return .Err(LlmError.Parse("embedding response: " + e))
-	}
-	let root = *rootPtr
-	if let .None = root.AsObj() {
-		return .Err(LlmError.Parse("embedding response: expected JSON object"))
-	}
-
-	let data: List[EmbeddingItem] = []
-	if let .Some(dataPtr) = root.Get("data") {
-		if let .Some(items) = (*dataPtr).AsArr() {
-			var i = 0
-			for i < items.Len() {
-				let itemObj = *items[i]
-				let idx = JFieldI64(itemObj, "index", i)
-				let vec: List[F64] = []
-				if let .Some(embPtr) = itemObj.Get("embedding") {
-					if let .Some(nums) = (*embPtr).AsArr() {
-						var j = 0
-						for j < nums.Len() {
-							match (*nums[j]).AsF64() {
-								.Some(f) => vec.Push(f)
-								.None => return .Err(LlmError.Parse("embedding response: non-numeric vector element"))
-							}
-							j += 1
-						}
-					}
-				}
-				data.Push(EmbeddingItem{ index: idx; embedding: vec })
-				i += 1
-			}
-		}
-	}
-
-	let usage = match root.Get("usage") {
-		.Some(uPtr) => DecodeUsage(*uPtr)
-		.None => Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
-	}
-
-	.Ok(EmbeddingResponse{
-		object: JFieldStr(root, "object", "")
-		model: JFieldStr(root, "model", "")
-		data: data
-		usage: usage
-	})
-}
-
-/// Parses a `ListModelsResponse` from an OpenAI-compatible JSON string.
-pub fun DecodeListModelsResponse(raw: String) -> ListModelsResponse ! LlmError {
-	let rootPtr = match ParseJson(raw) {
-		.Ok(v) => v
-		.Err(e) => return .Err(LlmError.Parse("models response: " + e))
-	}
-	let root = *rootPtr
-	if let .None = root.AsObj() {
-		return .Err(LlmError.Parse("models response: expected JSON object"))
-	}
-
-	let models: List[ModelInfo] = []
-	if let .Some(dataPtr) = root.Get("data") {
-		if let .Some(items) = (*dataPtr).AsArr() {
-			var i = 0
-			for i < items.Len() {
-				let mObj = *items[i]
-				models.Push(ModelInfo{
-					id: JFieldStr(mObj, "id", "")
-					object: JFieldStr(mObj, "object", "")
-					created: JFieldI64(mObj, "created", 0)
-					ownedBy: JFieldStr(mObj, "owned_by", "")
-				})
-				i += 1
-			}
-		}
-	}
-
-	.Ok(ListModelsResponse{ object: JFieldStr(root, "object", ""); data: models })
 }

@@ -180,7 +180,7 @@ def JParser {
 		if b == b'[' { return self.ParseArray() }
 		if b == b'{' { return self.ParseObject() }
 		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNumber() }
-		.Err("json: unexpected character at byte " + I64ToString(self.pos))
+		.Err("json: unexpected character at byte " + self.pos.ToString())
 	}
 
 	fun ParseNull(var self) -> ^JVal ! String {
@@ -188,7 +188,7 @@ def JParser {
 			self.pos += 4
 			return .Ok(box JVal.Null)
 		}
-		.Err("json: invalid literal at byte " + I64ToString(self.pos))
+		.Err("json: invalid literal at byte " + self.pos.ToString())
 	}
 
 	fun ParseBool(var self) -> ^JVal ! String {
@@ -200,7 +200,7 @@ def JParser {
 			self.pos += 5
 			return .Ok(box JVal.Bool(false))
 		}
-		.Err("json: invalid boolean literal at byte " + I64ToString(self.pos))
+		.Err("json: invalid boolean literal at byte " + self.pos.ToString())
 	}
 
 	fun ParseNumber(var self) -> ^JVal ! String {
@@ -209,7 +209,7 @@ def JParser {
 			self.pos += 1
 		}
 		if self.pos >= self.src.Len() {
-			return .Err("json: incomplete number at byte " + I64ToString(start))
+			return .Err("json: incomplete number at byte " + start.ToString())
 		}
 		let first = self.src.ByteAt(self.pos)
 		if first == b'0' {
@@ -217,7 +217,7 @@ def JParser {
 			if self.pos < self.src.Len() {
 				let next = self.src.ByteAt(self.pos)
 				if next >= b'0' && next <= b'9' {
-					return .Err("json: leading zero in number at byte " + I64ToString(start))
+					return .Err("json: leading zero in number at byte " + start.ToString())
 				}
 			}
 		} else if first >= b'1' && first <= b'9' {
@@ -230,7 +230,7 @@ def JParser {
 				}
 			}
 		} else {
-			return .Err("json: invalid number at byte " + I64ToString(start))
+			return .Err("json: invalid number at byte " + start.ToString())
 		}
 
 		var isFloat = false
@@ -247,7 +247,7 @@ def JParser {
 				}
 			}
 			if self.pos == fracStart {
-				return .Err("json: missing fraction digits at byte " + I64ToString(start))
+				return .Err("json: missing fraction digits at byte " + start.ToString())
 			}
 		}
 		if self.pos < self.src.Len() && (self.src.ByteAt(self.pos) == b'e' || self.src.ByteAt(self.pos) == b'E') {
@@ -266,7 +266,7 @@ def JParser {
 				}
 			}
 			if self.pos == expStart {
-				return .Err("json: missing exponent digits at byte " + I64ToString(start))
+				return .Err("json: missing exponent digits at byte " + start.ToString())
 			}
 		}
 
@@ -284,14 +284,14 @@ def JParser {
 
 	fun ParseHex4(var self) -> I64 ! String {
 		if self.pos + 4 > self.src.Len() {
-			return .Err("json: truncated \\uXXXX escape at byte " + I64ToString(self.pos))
+			return .Err("json: truncated \\uXXXX escape at byte " + self.pos.ToString())
 		}
 		var val: I64 = 0
 		var i = 0
 		for i < 4 {
 			let d = HexDigitVal(self.src.ByteAt(self.pos + i))
 			if d < 0 {
-				return .Err("json: invalid hex digit in \\uXXXX escape at byte " + I64ToString(self.pos + i))
+				return .Err("json: invalid hex digit in \\uXXXX escape at byte " + (self.pos + i).ToString())
 			}
 			val = val << 4 | d
 			i += 1
@@ -302,7 +302,7 @@ def JParser {
 
 	fun ParseString(var self) -> String ! String {
 		if self.Peek() != .Some(b'"') {
-			return .Err("json: expected '\"' at byte " + I64ToString(self.pos))
+			return .Err("json: expected '\"' at byte " + self.pos.ToString())
 		}
 		self.pos += 1
 		let sb = StringBuilder.New()
@@ -313,7 +313,7 @@ def JParser {
 				return .Ok(sb.Build())
 			}
 			if b < 0x20 {
-				return .Err("json: unescaped control character in string at byte " + I64ToString(self.pos))
+				return .Err("json: unescaped control character in string at byte " + self.pos.ToString())
 			}
 			if b == b'\\' {
 				self.pos += 1
@@ -359,7 +359,7 @@ def JParser {
 						AppendUtf8CodePoint(sb, u1)
 					}
 				} else {
-					return .Err("json: invalid escape character at byte " + I64ToString(self.pos - 1))
+					return .Err("json: invalid escape character at byte " + (self.pos - 1).ToString())
 				}
 			} else {
 				sb.AppendByte(b)
@@ -395,7 +395,7 @@ def JParser {
 					self.depth -= 1
 					return .Ok(box JVal.Arr(items))
 				}
-				_ => return .Err("json: expected ',' or ']' in array at byte " + I64ToString(self.pos))
+				_ => return .Err("json: expected ',' or ']' in array at byte " + self.pos.ToString())
 			}
 		}
 		.Err("json: unterminated array")
@@ -419,7 +419,7 @@ def JParser {
 			let k = try self.ParseString()
 			self.SkipWs()
 			if self.Peek() != .Some(b':') {
-				return .Err("json: expected ':' after object key at byte " + I64ToString(self.pos))
+				return .Err("json: expected ':' after object key at byte " + self.pos.ToString())
 			}
 			self.pos += 1
 			let v = try self.ParseValue()
@@ -434,7 +434,7 @@ def JParser {
 					self.depth -= 1
 					return .Ok(box JVal.Obj(entries))
 				}
-				_ => return .Err("json: expected ',' or '}' in object at byte " + I64ToString(self.pos))
+				_ => return .Err("json: expected ',' or '}' in object at byte " + self.pos.ToString())
 			}
 		}
 		.Err("json: unterminated object")
@@ -446,7 +446,7 @@ fun ParseJson(src: String) -> ^JVal ! String {
 	let val = try p.ParseValue()
 	p.SkipWs()
 	if p.pos != src.Len() {
-		return .Err("json: unexpected trailing characters at byte " + I64ToString(p.pos))
+		return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
 	}
 	.Ok(val)
 }

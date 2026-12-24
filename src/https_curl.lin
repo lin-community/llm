@@ -26,7 +26,7 @@ fun ResolveTempDir() -> String {
 fun StageCurlBody(body: String) -> String ! LlmError {
 	let dir = ResolveTempDir()
 	let sep = if dir.EndsWith("/") || dir.EndsWith("\\") { "" } else { "/" }
-	let path = dir + sep + "lin_llm_body_" + I64ToString(time.NowNanos()) + ".tmp"
+	let path = dir + sep + "lin_llm_body_" + time.NowNanos().ToString() + ".tmp"
 	if let .Err(e) = fs.WriteText(path, body) {
 		return .Err(LlmError.Transport("https: failed to stage request body: " + e.ToString()))
 	}
@@ -86,7 +86,7 @@ fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
 			secs = 1
 		}
 		cmd.Arg("--max-time")
-		cmd.Arg(I64ToString(secs))
+		cmd.Arg(secs.ToString())
 	}
 	for k, v in spec.headers {
 		cmd.Arg("-H")
@@ -106,7 +106,7 @@ fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
 
 	if !out.IsSuccess() {
 		let detail = out.stderr.Trim()
-		let msg = if detail != "" { "https: curl exited with status " + I64ToString(out.status) + ": " + detail } else { "https: curl exited with status " + I64ToString(out.status) }
+		let msg = if detail != "" { "https: curl exited with status " + out.status.ToString() + ": " + detail } else { "https: curl exited with status " + out.status.ToString() }
 		return .Err(LlmError.Transport(msg))
 	}
 	let finalRaw = UnwrapFinalHttpResponse(out.stdout)

@@ -94,7 +94,7 @@ fun TestLoopbackChatEmbeddingsModelsAndErrors(t: ^testing.Test) {
 		})
 	}
 
-	let cfg = ClientConfig.Custom("http://127.0.0.1:" + I64ToString(port) + "/v1/", "sk-test-123").WithOrganization("org-lin").WithHeader("X-Custom-Trace", "trace-42").WithTimeoutMs(5000)
+	let cfg = ClientConfig.Custom("http://127.0.0.1:" + port.ToString() + "/v1/", "sk-test-123").WithOrganization("org-lin").WithHeader("X-Custom-Trace", "trace-42").WithTimeoutMs(5000)
 	let client = Client.New(cfg)
 
 	// 1. Chat
@@ -133,8 +133,7 @@ fun TestLoopbackChatEmbeddingsModelsAndErrors(t: ^testing.Test) {
 	match client.Chat(ChatRequest.New("gpt-4o-mini", [ChatMessage.User("retry?")])) {
 		.Ok(_) => t.Fail("expected 429 error")
 		.Err(e) => {
-			// WORKAROUND(lin): t.Equal[T] compares enum stack addresses instead of value/Eq
-			t.Assert(e.kind == .Api, "expected LlmErrorKind.Api")
+			t.Equal(e.kind, .Api)
 			t.Equal(e.kind.ToString(), "api")
 			t.Equal(e.status, 429)
 			t.Equal(e.errorType, "rate_limit_error")
@@ -148,15 +147,14 @@ fun TestLoopbackChatEmbeddingsModelsAndErrors(t: ^testing.Test) {
 	match client.Chat(ChatRequest.New("", [ChatMessage.User("hi")])) {
 		.Ok(_) => t.Fail("expected InvalidConfig for empty model")
 		.Err(e) => {
-			// WORKAROUND(lin): t.Equal[T] compares enum stack addresses instead of value/Eq
-			t.Assert(e.kind == .InvalidConfig, "expected LlmErrorKind.InvalidConfig")
+			t.Equal(e.kind, .InvalidConfig)
 			t.Equal(e.kind.ToString(), "invalid_config")
 		}
 	}
 	let badClient = Client.Custom("ftp://127.0.0.1/v1", "")
 	match badClient.ListModels() {
 		.Ok(_) => t.Fail("expected InvalidConfig for unsupported URL scheme")
-		.Err(e) => t.Assert(e.kind == .InvalidConfig, "expected LlmErrorKind.InvalidConfig")
+		.Err(e) => t.Equal(e.kind, .InvalidConfig)
 	}
 
 	srv.Join()
@@ -218,7 +216,7 @@ fun TestLoopbackChatStreamChunkedSse(t: ^testing.Test) {
 		}
 	}
 
-	let client = Client.Custom("http://127.0.0.1:" + I64ToString(port) + "/v1", "")
+	let client = Client.Custom("http://127.0.0.1:" + port.ToString() + "/v1", "")
 	let seenDeltas: List[String] = []
 	match client.ChatStream(ChatRequest.New("llama3", [ChatMessage.User("stream please")]), (chunk: ChatChunk) => { seenDeltas.Push(chunk.FirstDeltaContent()) }) {
 		.Ok(resp) => {
@@ -279,7 +277,7 @@ fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
 		})
 	}
 
-	let client = Client.Custom("http://127.0.0.1:" + I64ToString(port) + "/v1", "bad-key")
+	let client = Client.Custom("http://127.0.0.1:" + port.ToString() + "/v1", "bad-key")
 	let errChunks: List[ChatChunk] = []
 	match client.ChatStream(ChatRequest.New("gpt-4o", [ChatMessage.User("hi")]), (c: ChatChunk) => { errChunks.Push(c) }) {
 		.Ok(_) => t.Fail("expected 401 error")

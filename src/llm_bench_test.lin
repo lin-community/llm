@@ -1,0 +1,53 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSseEventParsing(b: ^testing.Bench) {
+	let sample = ": keep-alive\r\n" + "data: {\"id\":\"chatcmpl-b1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"finish_reason\":null}]}\r\n\r\n" + "data: {\"id\":\"chatcmpl-b1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from \"},\"finish_reason\":null}]}\r\n\r\n" + "data: {\"id\":\"chatcmpl-b1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Lin!\"},\"finish_reason\":\"stop\"}]}\r\n\r\n" + "data: [DONE]\r\n\r\n"
+	b.SetBytes(sample.Len())
+	b.Iter(() => {
+		var parser = SseParser.New()
+		let evs = parser.Feed(sample)
+		let tail = parser.Finish()
+		b.Keep(evs.Len() + tail.Len())
+	})
+}
+
+@Bench
+fun BenchSseStreamAccumulate(b: ^testing.Bench) {
+	let sample = ": keep-alive\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Thinking step by step.\"},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello, \"},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Tokyo\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":9,\"total_tokens\":24}}\n\n" + "data: [DONE]\n\n"
+	b.SetBytes(sample.Len())
+	b.Iter(() => {
+		match AccumulateStream(sample) {
+			.Ok(resp) => b.Keep(resp.usage.totalTokens)
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchChatRequestEncode(b: ^testing.Bench) {
+	let schema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+	let tools: List[ToolDef] = [ToolDef.Function("get_weather", "Get current weather for a city", schema)]
+	let msgs: List[ChatMessage] = [ChatMessage.System("You are a concise assistant."), ChatMessage.User("What is the weather in \"Tokyo\"?\nPlease respond concisely."), ChatMessage.AssistantToolCalls("", [ToolCall.Function("call_1", "get_weather", "{\"city\":\"Tokyo\"}")]), ChatMessage.Tool("call_1", "{\"temp_c\":22,\"sky\":\"clear\"}").WithName("get_weather")]
+	let req = ChatRequest.New("gpt-4o-mini", msgs).WithTemperature(0.2).WithTopP(0.9).WithMaxTokens(256).WithTools(tools)
+	let sampleLen = req.ToJson().Len()
+	b.SetBytes(sampleLen)
+	b.Iter(() => {
+		let out = req.ToJson()
+		b.Keep(out.Len())
+	})
+}
+
+@Bench
+fun BenchChatResponseDecode(b: ^testing.Bench) {
+	let raw = "{\"id\":\"chatcmpl-123\",\"object\":\"chat.completion\",\"created\":1710000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello from Lin!\",\"tool_calls\":[{\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"lin lang\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":30}}"
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match ChatResponse.FromJson(raw) {
+			.Ok(resp) => b.Keep(resp.usage.totalTokens)
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}

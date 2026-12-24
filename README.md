@@ -27,7 +27,7 @@ Works out of the box with **OpenAI**, **DeepSeek**, **Ollama**, and any custom O
 
 ```toml
 [dependencies]
-"lin-community/llm" = "0.1.0"
+"lin-community/llm" = "0.1.3"
 ```
 
 ```bash
@@ -119,7 +119,7 @@ pub fun Main() -> I64 {
 	}
 	match client.Embeddings(llm.EmbeddingRequest.Single("nomic-embed-text", "hello lin")) {
 		.Ok(resp) => {
-			Println("dims: " + I64ToString(resp.FirstEmbedding().Len()))
+			Println("dims: " + resp.FirstEmbedding().Len().ToString())
 			0
 		}
 		.Err(e) => {

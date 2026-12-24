@@ -240,14 +240,13 @@ fun TestChatResponseDecoding(t: ^testing.Test) {
 	match DecodeChatResponse("not json") {
 		.Ok(_) => t.Fail("expected parse error")
 		.Err(e) => {
-			// WORKAROUND(lin): t.Equal[T] compares enum stack addresses instead of value/Eq
-			t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+			t.Equal(e.kind, .Parse)
 			t.Equal(e.kind.ToString(), "parse")
 		}
 	}
 	match DecodeChatResponse("[1,2,3]") {
 		.Ok(_) => t.Fail("expected parse error for non-object JSON")
-		.Err(e) => t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+		.Err(e) => t.Equal(e.kind, .Parse)
 	}
 }
 
@@ -317,7 +316,7 @@ fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
 	// Reject non-numeric embedding element
 	match DecodeEmbeddingResponse("{\"data\":[{\"index\":0,\"embedding\":[\"bad\"]}]}") {
 		.Ok(_) => t.Fail("expected parse error for non-numeric embedding")
-		.Err(e) => t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+		.Err(e) => t.Equal(e.kind, .Parse)
 	}
 }
 
@@ -325,8 +324,7 @@ fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
 fun TestErrorResponseParsing(t: ^testing.Test) {
 	let authBody = "{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"}}"
 	let e401 = ParseErrorResponse(401, authBody)
-	// WORKAROUND(lin): t.Equal[T] compares enum stack addresses instead of value/Eq
-	t.Assert(e401.kind == .Api, "expected LlmErrorKind.Api")
+	t.Equal(e401.kind, .Api)
 	t.Equal(e401.kind.ToString(), "api")
 	t.Equal(e401.status, 401)
 	t.Equal(e401.errorType, "invalid_request_error")
@@ -471,6 +469,6 @@ fun TestSseStreamAccumulationContentReasoningAndToolCalls(t: ^testing.Test) {
 	// Reject malformed streaming chunk JSON
 	match ParseChatChunk("{broken") {
 		.Ok(_) => t.Fail("expected parse error for malformed chunk")
-		.Err(e) => t.Assert(e.kind == .Parse, "expected LlmErrorKind.Parse")
+		.Err(e) => t.Equal(e.kind, .Parse)
 	}
 }

@@ -1,0 +1,417 @@
+//! OpenAI-compatible request, response, tool-calling, embedding, and model metadata types.
+
+// --- Tool Definitions & Calls ---
+
+/// Function schema embedded inside a `ToolDef`.
+pub struct ToolFunction {
+	pub name: String
+	pub description: String
+	pub parametersJson: String
+}
+
+/// Tool definition passed in `ChatRequest.tools`.
+pub struct ToolDef {
+	pub kind: String
+	pub function: ToolFunction
+}
+
+def ToolDef {
+	/// Creates a `"function"` tool definition with a raw JSON Schema `parametersJson` object.
+	pub fun Function(name: String, description: String, parametersJson: String) -> ToolDef {
+		ToolDef{
+			kind: "function"
+			function: ToolFunction{ name: name; description: description; parametersJson: parametersJson }
+		}
+	}
+}
+
+/// Function name and JSON arguments string inside a `ToolCall`.
+pub struct ToolCallFunction {
+	pub name: String
+	pub arguments: String
+}
+
+/// Model-emitted tool invocation inside an assistant `ChatMessage`.
+pub struct ToolCall {
+	pub id: String
+	pub kind: String
+	pub function: ToolCallFunction
+}
+
+def ToolCall {
+	/// Creates a `"function"` tool call.
+	pub fun Function(id: String, name: String, arguments: String) -> ToolCall {
+		ToolCall{
+			id: id
+			kind: "function"
+			function: ToolCallFunction{ name: name; arguments: arguments }
+		}
+	}
+}
+
+// --- Chat Messages & Request/Response ---
+
+/// A message in a chat conversation (`system`, `user`, `assistant`, or `tool`).
+pub struct ChatMessage {
+	pub role: String
+	pub content: String
+	pub name: String
+	pub toolCalls: List[ToolCall]
+	pub toolCallId: String
+}
+
+def ChatMessage {
+	/// Creates a `system` role message.
+	pub fun System(content: String) -> ChatMessage {
+		ChatMessage{
+			role: "system"
+			content: content
+			name: ""
+			toolCalls: []
+			toolCallId: ""
+		}
+	}
+
+	/// Creates a `user` role message.
+	pub fun User(content: String) -> ChatMessage {
+		ChatMessage{
+			role: "user"
+			content: content
+			name: ""
+			toolCalls: []
+			toolCallId: ""
+		}
+	}
+
+	/// Creates an `assistant` role message.
+	pub fun Assistant(content: String) -> ChatMessage {
+		ChatMessage{
+			role: "assistant"
+			content: content
+			name: ""
+			toolCalls: []
+			toolCallId: ""
+		}
+	}
+
+	/// Creates an `assistant` message carrying tool calls.
+	pub fun AssistantToolCalls(content: String, toolCalls: List[ToolCall]) -> ChatMessage {
+		ChatMessage{
+			role: "assistant"
+			content: content
+			name: ""
+			toolCalls: toolCalls
+			toolCallId: ""
+		}
+	}
+
+	/// Creates a `tool` role response message referencing `toolCallId`.
+	pub fun Tool(toolCallId: String, content: String) -> ChatMessage {
+		ChatMessage{
+			role: "tool"
+			content: content
+			name: ""
+			toolCalls: []
+			toolCallId: toolCallId
+		}
+	}
+
+	/// Returns a copy with optional participant/function `name` set.
+	pub fun WithName(self, name: String) -> ChatMessage {
+		var next = self
+		next.name = name
+		next
+	}
+}
+
+/// Output format constraint (`text`, `json_object`, or `json_schema`).
+pub struct ResponseFormat {
+	pub kind: String
+	pub schemaName: String
+	pub schemaJson: String
+	pub strict: Bool
+}
+
+def ResponseFormat {
+	/// Default plain-text output format (`{"type":"text"}`).
+	pub fun Text() -> ResponseFormat {
+		ResponseFormat{
+			kind: "text"
+			schemaName: ""
+			schemaJson: ""
+			strict: false
+		}
+	}
+
+	/// JSON mode (`{"type":"json_object"}`).
+	pub fun JsonObject() -> ResponseFormat {
+		ResponseFormat{
+			kind: "json_object"
+			schemaName: ""
+			schemaJson: ""
+			strict: false
+		}
+	}
+
+	/// Structured Outputs JSON Schema mode (`{"type":"json_schema","json_schema":...}`).
+	pub fun JsonSchema(name: String, schemaJson: String, strict: Bool) -> ResponseFormat {
+		ResponseFormat{
+			kind: "json_schema"
+			schemaName: name
+			schemaJson: schemaJson
+			strict: strict
+		}
+	}
+}
+
+/// Request payload for `POST /chat/completions`.
+pub struct ChatRequest {
+	pub model: String
+	pub messages: List[ChatMessage]
+	pub temperature: ?F64
+	pub topP: ?F64
+	pub maxTokens: ?I64
+	pub stop: List[String]
+	pub stream: Bool
+	pub tools: List[ToolDef]
+	pub responseFormat: ?ResponseFormat
+}
+
+def ChatRequest {
+	/// Creates a minimal chat completion request with `model` and `messages`.
+	pub fun New(model: String, messages: List[ChatMessage]) -> ChatRequest {
+		ChatRequest{
+			model: model
+			messages: messages
+			temperature: .None
+			topP: .None
+			maxTokens: .None
+			stop: []
+			stream: false
+			tools: []
+			responseFormat: .None
+		}
+	}
+
+	/// Returns a copy with sampling `temperature` set.
+	pub fun WithTemperature(self, v: F64) -> ChatRequest {
+		var next = self
+		next.temperature = .Some(v)
+		next
+	}
+
+	/// Returns a copy with nucleus sampling `top_p` set.
+	pub fun WithTopP(self, v: F64) -> ChatRequest {
+		var next = self
+		next.topP = .Some(v)
+		next
+	}
+
+	/// Returns a copy with `max_tokens` set.
+	pub fun WithMaxTokens(self, n: I64) -> ChatRequest {
+		var next = self
+		next.maxTokens = .Some(n)
+		next
+	}
+
+	/// Returns a copy with `stop` sequences set.
+	pub fun WithStop(self, stop: List[String]) -> ChatRequest {
+		var next = self
+		next.stop = stop
+		next
+	}
+
+	/// Returns a copy with `stream` enabled or disabled.
+	pub fun WithStream(self, enabled: Bool) -> ChatRequest {
+		var next = self
+		next.stream = enabled
+		next
+	}
+
+	/// Returns a copy with function `tools` set.
+	pub fun WithTools(self, tools: List[ToolDef]) -> ChatRequest {
+		var next = self
+		next.tools = tools
+		next
+	}
+
+	/// Returns a copy with `response_format` set.
+	pub fun WithResponseFormat(self, fmt: ResponseFormat) -> ChatRequest {
+		var next = self
+		next.responseFormat = .Some(fmt)
+		next
+	}
+
+	/// Serializes this chat request to compact JSON.
+	pub fun ToJson(self) -> String {
+		EncodeChatRequest(self)
+	}
+}
+
+/// Token usage statistics returned by chat and embedding endpoints.
+pub struct Usage {
+	pub promptTokens: I64
+	pub completionTokens: I64
+	pub totalTokens: I64
+}
+
+/// A single completion choice inside `ChatResponse`.
+pub struct ChatChoice {
+	pub index: I64
+	pub message: ChatMessage
+	pub finishReason: String
+}
+
+/// Response payload from `POST /chat/completions`.
+pub struct ChatResponse {
+	pub id: String
+	pub object: String
+	pub created: I64
+	pub model: String
+	pub choices: List[ChatChoice]
+	pub usage: Usage
+}
+
+def ChatResponse {
+	/// Returns the text content of the first choice, or `""` when `choices` is empty.
+	pub fun FirstContent(self) -> String {
+		if self.choices.Len() == 0 { return "" }
+		self.choices[0].message.content
+	}
+
+	/// Returns the `ChatMessage` of the first choice, or `.None` when `choices` is empty.
+	pub fun FirstMessage(self) -> ?ChatMessage {
+		if self.choices.Len() == 0 { return .None }
+		.Some(self.choices[0].message)
+	}
+
+	/// Returns the tool calls of the first choice, or an empty list when absent.
+	pub fun FirstToolCalls(self) -> List[ToolCall] {
+		if self.choices.Len() == 0 { return [] }
+		self.choices[0].message.toolCalls
+	}
+
+	/// Returns the `finish_reason` of the first choice, or `""` when `choices` is empty.
+	pub fun FirstFinishReason(self) -> String {
+		if self.choices.Len() == 0 { return "" }
+		self.choices[0].finishReason
+	}
+
+	/// Parses a `ChatResponse` from a JSON string.
+	pub fun FromJson(raw: String) -> ChatResponse ! LlmError {
+		DecodeChatResponse(raw)
+	}
+}
+
+// --- Embeddings ---
+
+/// Request payload for `POST /embeddings`.
+pub struct EmbeddingRequest {
+	pub model: String
+	pub input: List[String]
+	pub encodingFormat: String
+	pub dimensions: ?I64
+}
+
+def EmbeddingRequest {
+	/// Creates an embedding request for a single input string.
+	pub fun Single(model: String, text: String) -> EmbeddingRequest {
+		let items: List[String] = [text]
+		EmbeddingRequest{
+			model: model
+			input: items
+			encodingFormat: ""
+			dimensions: .None
+		}
+	}
+
+	/// Creates an embedding request for a batch of input strings.
+	pub fun Batch(model: String, texts: List[String]) -> EmbeddingRequest {
+		EmbeddingRequest{
+			model: model
+			input: texts
+			encodingFormat: ""
+			dimensions: .None
+		}
+	}
+
+	/// Returns a copy with output vector `dimensions` set.
+	pub fun WithDimensions(self, dims: I64) -> EmbeddingRequest {
+		var next = self
+		next.dimensions = .Some(dims)
+		next
+	}
+
+	/// Returns a copy with `encoding_format` set (e.g. `"float"`).
+	pub fun WithEncodingFormat(self, fmt: String) -> EmbeddingRequest {
+		var next = self
+		next.encodingFormat = fmt
+		next
+	}
+
+	/// Serializes this embedding request to compact JSON.
+	pub fun ToJson(self) -> String {
+		EncodeEmbeddingRequest(self)
+	}
+}
+
+/// A single embedding vector item inside `EmbeddingResponse`.
+pub struct EmbeddingItem {
+	pub index: I64
+	pub embedding: List[F64]
+}
+
+/// Response payload from `POST /embeddings`.
+pub struct EmbeddingResponse {
+	pub object: String
+	pub model: String
+	pub data: List[EmbeddingItem]
+	pub usage: Usage
+}
+
+def EmbeddingResponse {
+	/// Returns the first embedding vector, or an empty list if `data` is empty.
+	pub fun FirstEmbedding(self) -> List[F64] {
+		if self.data.Len() == 0 { return [] }
+		self.data[0].embedding
+	}
+
+	/// Parses an `EmbeddingResponse` from a JSON string.
+	pub fun FromJson(raw: String) -> EmbeddingResponse ! LlmError {
+		DecodeEmbeddingResponse(raw)
+	}
+}
+
+// --- Models ---
+
+/// Metadata for a single model returned by `GET /models`.
+pub struct ModelInfo {
+	pub id: String
+	pub object: String
+	pub created: I64
+	pub ownedBy: String
+}
+
+/// Response payload from `GET /models`.
+pub struct ListModelsResponse {
+	pub object: String
+	pub data: List[ModelInfo]
+}
+
+def ListModelsResponse {
+	/// Returns the list of model IDs from `data`.
+	pub fun ModelIds(self) -> List[String] {
+		let ids: List[String] = []
+		var i = 0
+		for i < self.data.Len() {
+			ids.Push(self.data[i].id)
+			i += 1
+		}
+		ids
+	}
+
+	/// Parses a `ListModelsResponse` from a JSON string.
+	pub fun FromJson(raw: String) -> ListModelsResponse ! LlmError {
+		DecodeListModelsResponse(raw)
+	}
+}
