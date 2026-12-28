@@ -41,7 +41,9 @@ pub struct ChatChunk {
 def ChatChunk {
 	/// Returns the delta text content of the first choice, or `""` when absent.
 	pub fun FirstDeltaContent(self) -> String {
-		if self.choices.Len() == 0 { return "" }
+		if self.choices.Len() == 0 {
+			return ""
+		}
 		self.choices[0].delta.content
 	}
 }
@@ -192,7 +194,9 @@ def StreamAccumulator {
 	fun FindOrCreateChoice(var self, index: I64) -> I64 {
 		var i = 0
 		for i < self.choices.Len() {
-			if self.choices[i].index == index { return i }
+			if self.choices[i].index == index {
+				return i
+			}
 			i += 1
 		}
 		let pos = self.choices.Len()
@@ -284,7 +288,9 @@ def StreamAccumulator {
 	/// Processes a single `SseEvent`, returning `true` when `[DONE]` is received.
 	pub fun FeedSseEvent(var self, ev: SseEvent) -> Bool ! LlmError {
 		let trimmed = ev.data.Trim()
-		if trimmed == "" { return .Ok(false) }
+		if trimmed == "" {
+			return .Ok(false)
+		}
 		if trimmed == "[DONE]" {
 			self.done = true
 			return .Ok(true)
@@ -301,13 +307,17 @@ def StreamAccumulator {
 
 	/// Returns the accumulated text content of the first choice so far.
 	pub fun Content(self) -> String {
-		if self.choices.Len() == 0 { return "" }
+		if self.choices.Len() == 0 {
+			return ""
+		}
 		self.choices[0].content.Build()
 	}
 
 	/// Returns the accumulated reasoning content of the first choice (e.g. DeepSeek R1).
 	pub fun ReasoningContent(self) -> String {
-		if self.choices.Len() == 0 { return "" }
+		if self.choices.Len() == 0 {
+			return ""
+		}
 		self.choices[0].reasoning.Build()
 	}
 
@@ -357,14 +367,18 @@ pub fun AccumulateStream(rawSse: String) -> ChatResponse ! LlmError {
 	var i = 0
 	for i < events.Len() {
 		let done = try acc.FeedSseEvent(events[i])
-		if done { return .Ok(acc.Build()) }
+		if done {
+			return .Ok(acc.Build())
+		}
 		i += 1
 	}
 	let tail = parser.Finish()
 	var j = 0
 	for j < tail.Len() {
 		let done = try acc.FeedSseEvent(tail[j])
-		if done { return .Ok(acc.Build()) }
+		if done {
+			return .Ok(acc.Build())
+		}
 		j += 1
 	}
 	.Ok(acc.Build())

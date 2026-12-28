@@ -14,7 +14,9 @@ pub enum SseLine {
 
 /// Parses a single SSE line (with line endings already stripped).
 pub fun ParseSseLine(line: String) -> SseLine {
-	if line.Len() == 0 { return .Blank }
+	if line.Len() == 0 {
+		return .Blank
+	}
 	if line.ByteAt(0) == b':' {
 		var start = 1
 		if line.Len() > 1 && line.ByteAt(1) == b' ' {
@@ -31,7 +33,9 @@ pub fun ParseSseLine(line: String) -> SseLine {
 		}
 		i += 1
 	}
-	if colon < 0 { return .Field(line, "") }
+	if colon < 0 {
+		return .Field(line, "")
+	}
 	let field = line.Slice(0, colon)
 	var valStart = colon + 1
 	if valStart < line.Len() && line.ByteAt(valStart) == b' ' {
@@ -147,7 +151,9 @@ def SseParser {
 	/// and returns all complete `SseEvent`s parsed so far.
 	pub fun Feed(var self, chunk: String) -> List[SseEvent] {
 		let events: List[SseEvent] = []
-		if chunk.Len() == 0 { return events }
+		if chunk.Len() == 0 {
+			return events
+		}
 		var startIdx = 0
 		if !self.started {
 			self.started = true
@@ -155,8 +161,14 @@ def SseParser {
 				startIdx = 3
 			}
 		}
-		let data = if startIdx > 0 { chunk.Slice(startIdx, chunk.Len()) } else { chunk }
-		if data.Len() == 0 { return events }
+		let data = if startIdx > 0 {
+			chunk.Slice(startIdx, chunk.Len())
+		} else {
+			chunk
+		}
+		if data.Len() == 0 {
+			return events
+		}
 
 		var pos = 0
 		if self.skipLeadingLf {
@@ -222,12 +234,16 @@ def SseParser {
 }
 
 fun ParseNonNegAsciiInt(s: String) -> ?I64 {
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var acc: I64 = 0
 	var i = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		acc = acc * 10 + (b - b'0') as I64
 		i += 1
 	}

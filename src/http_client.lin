@@ -9,7 +9,9 @@ import std.time
 
 fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
 	let n = a.Len()
-	if b.Len() != n { return false }
+	if b.Len() != n {
+		return false
+	}
 	var i = 0
 	for i < n {
 		var ca = a.ByteAt(i)
@@ -20,7 +22,9 @@ fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
 		if cb >= b'A' && cb <= b'Z' {
 			cb += 32
 		}
-		if ca != cb { return false }
+		if ca != cb {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -28,7 +32,9 @@ fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
 
 fun GetHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
 	for k, v in hdrs {
-		if AsciiEqIgnoreCase(k, name) { return .Some(v) }
+		if AsciiEqIgnoreCase(k, name) {
+			return .Some(v)
+		}
 	}
 	.None
 }
@@ -44,7 +50,9 @@ fun FindCrlf(s: String, start: I64) -> I64 {
 	var i = start
 	let limit = s.Len() - 1
 	for i < limit {
-		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' { return i }
+		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -74,13 +82,17 @@ fun ParseChunkSizeHex(line: String) -> I64 ! String {
 		i += 1
 	}
 	let raw = line.Slice(0, end).Trim()
-	if raw.Len() == 0 { return .Err("http: empty chunk size") }
+	if raw.Len() == 0 {
+		return .Err("http: empty chunk size")
+	}
 	var acc: I64 = 0
 	var k = 0
 	for k < raw.Len() {
 		let d = HexDigitVal(raw.ByteAt(k))
-		if d < 0 { return .Err("http: invalid hex chunk size: " + raw) }
-		acc = acc << 4 | d
+		if d < 0 {
+			return .Err("http: invalid hex chunk size: " + raw)
+		}
+		acc = (acc << 4) | d
 		k += 1
 	}
 	.Ok(acc)
@@ -99,20 +111,25 @@ def ChunkedDecoder {
 	}
 
 	fun Feed(var self, data: String) -> String ! String {
-		if self.done { return .Ok("") }
+		if self.done {
+			return .Ok("")
+		}
 		if data.Len() > 0 {
 			self.buf = self.buf + data
 		}
 		let sb = StringBuilder.New()
 		for !self.done {
 			let lineEnd = FindCrlf(self.buf, 0)
-			if lineEnd < 0 { break }
+			if lineEnd < 0 {
+				break
+			}
 			let sizeLine = self.buf.Slice(0, lineEnd)
 			let chunkSize = try ParseChunkSizeHex(sizeLine)
 			if chunkSize == 0 {
 				// Need trailing CRLF after 0-length chunk (or trailers + CRLF)
 				let afterZero = lineEnd + 2
-				if afterZero + 2 <= self.buf.Len() && self.buf.ByteAt(afterZero) == b'\r' && self.buf.ByteAt(afterZero + 1) == b'\n' {
+				if afterZero + 2 <= self.buf.Len() && self.buf.ByteAt(afterZero) == b'\r' &&
+						self.buf.ByteAt(afterZero + 1) == b'\n' {
 					self.buf = self.buf.Slice(afterZero + 2, self.buf.Len())
 					self.done = true
 					break
@@ -127,7 +144,9 @@ def ChunkedDecoder {
 			}
 			let dataStart = lineEnd + 2
 			let dataEnd = dataStart + chunkSize
-			if dataEnd + 2 > self.buf.Len() { break }
+			if dataEnd + 2 > self.buf.Len() {
+				break
+			}
 			if self.buf.ByteAt(dataEnd) != b'\r' || self.buf.ByteAt(dataEnd + 1) != b'\n' {
 				return .Err("http: missing CRLF after chunk payload")
 			}
@@ -142,7 +161,9 @@ def ChunkedDecoder {
 pub fun DecodeChunkedBody(raw: String) -> String ! String {
 	var dec = ChunkedDecoder.New()
 	let out = try dec.Feed(raw)
-	if !dec.done { return .Err("http: truncated chunked body") }
+	if !dec.done {
+		return .Err("http: truncated chunked body")
+	}
 	.Ok(out)
 }
 
@@ -160,7 +181,8 @@ fun FormatHttp11Wire(spec: HttpRequestSpec, u: http.ParsedUrl) -> String {
 	}
 	sb.Append("\r\n")
 	for k, v in spec.headers {
-		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") || AsciiEqIgnoreCase(k, "Connection") {
+		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") ||
+				AsciiEqIgnoreCase(k, "Connection") {
 			continue
 		}
 		sb.Append(k)
@@ -194,7 +216,9 @@ fun SendAllTcp(var conn: net.TcpStream, data: String) -> Unit ! String {
 			.Ok(n) => n
 			.Err(e) => return .Err(e.ToString())
 		}
-		if sent <= 0 { return .Err("tcp send wrote 0 bytes") }
+		if sent <= 0 {
+			return .Err("tcp send wrote 0 bytes")
+		}
 		offset += sent
 	}
 	.Ok(.())
@@ -202,7 +226,9 @@ fun SendAllTcp(var conn: net.TcpStream, data: String) -> Unit ! String {
 
 fun ParseHttpResponseHead(headRaw: String) -> http.Response ! String {
 	let lines = headRaw.Split("\r\n")
-	if lines.Len() == 0 { return .Err("empty response status line") }
+	if lines.Len() == 0 {
+		return .Err("empty response status line")
+	}
 	let statusLine = lines[0].Trim()
 	if !statusLine.StartsWith("HTTP/") {
 		return .Err("invalid HTTP status line: " + statusLine)
@@ -313,11 +339,15 @@ fun ReadHttpBodyComplete(var conn: net.TcpStream, resp: http.Response, leftover:
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
 			}
-			if chunk.Len() == 0 { break }
+			if chunk.Len() == 0 {
+				break
+			}
 			body.Append(chunk)
 		}
 		let built = body.Build()
-		if built.Len() > need { return .Ok(built.Slice(0, need)) }
+		if built.Len() > need {
+			return .Ok(built.Slice(0, need))
+		}
 		return .Ok(built)
 	}
 
@@ -329,7 +359,9 @@ fun ReadHttpBodyComplete(var conn: net.TcpStream, resp: http.Response, leftover:
 			.Ok(c) => c
 			.Err(_) => break
 		}
-		if chunk.Len() == 0 { break }
+		if chunk.Len() == 0 {
+			break
+		}
 		body.Append(chunk)
 	}
 	.Ok(body.Build())
@@ -365,7 +397,12 @@ fun ExecutePlainHttp(spec: HttpRequestSpec, u: http.ParsedUrl) -> http.Response 
 	.Ok(resp)
 }
 
-fun FeedSseAndInvoke(var parser: SseParser, var acc: StreamAccumulator, data: String, onChunk: (ChatChunk) -> Unit) -> Bool ! LlmError {
+fun FeedSseAndInvoke(
+	var parser: SseParser,
+	var acc: StreamAccumulator,
+	data: String,
+	onChunk: (ChatChunk) -> Unit,
+) -> Bool ! LlmError {
 	let events = parser.Feed(data)
 	var i = 0
 	for i < events.Len() {
@@ -385,7 +422,11 @@ fun FeedSseAndInvoke(var parser: SseParser, var acc: StreamAccumulator, data: St
 	.Ok(false)
 }
 
-fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (ChatChunk) -> Unit) -> ChatResponse ! LlmError {
+fun ExecutePlainHttpStream(
+	spec: HttpRequestSpec,
+	u: http.ParsedUrl,
+	onChunk: (ChatChunk) -> Unit,
+) -> ChatResponse ! LlmError {
 	let addrs = match net.Resolve(u.host) {
 		.Ok(list) => list
 		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
@@ -434,7 +475,9 @@ fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (C
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
 			}
-			if rawChunk.Len() == 0 { break }
+			if rawChunk.Len() == 0 {
+				break
+			}
 			let decoded = match dec.Feed(rawChunk) {
 				.Ok(s) => s
 				.Err(e) => return .Err(LlmError.Parse(e))
@@ -458,13 +501,17 @@ fun ExecutePlainHttpStream(spec: HttpRequestSpec, u: http.ParsedUrl, onChunk: (C
 		}
 		for {
 			if let .Some(need) = hasCl {
-				if readBytes >= need { break }
+				if readBytes >= need {
+					break
+				}
 			}
 			let rawChunk = match RecvTcpChunk(var conn, 4096) {
 				.Ok(c) => c
 				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
 			}
-			if rawChunk.Len() == 0 { break }
+			if rawChunk.Len() == 0 {
+				break
+			}
 			readBytes += rawChunk.Len()
 			if try FeedSseAndInvoke(var parser, var acc, rawChunk, onChunk) {
 				return .Ok(acc.Build())
@@ -498,7 +545,9 @@ def Client {
 			.Ok(parsed) => parsed
 			.Err(e) => return .Err(LlmError.InvalidConfig(e.ToString()))
 		}
-		if u.scheme == "https" { return ExecuteHttpsCurl(spec) }
+		if u.scheme == "https" {
+			return ExecuteHttpsCurl(spec)
+		}
 		ExecutePlainHttp(spec, u)
 	}
 
@@ -532,7 +581,9 @@ def Client {
 			.Ok(parsed) => parsed
 			.Err(e) => return .Err(LlmError.InvalidConfig(e.ToString()))
 		}
-		if u.scheme == "http" { return ExecutePlainHttpStream(spec, u, onChunk) }
+		if u.scheme == "http" {
+			return ExecutePlainHttpStream(spec, u, onChunk)
+		}
 		let resp = try ExecuteHttpsCurl(spec)
 		if resp.status < 200 || resp.status >= 300 {
 			return .Err(ParseErrorResponse(resp.status, resp.body))

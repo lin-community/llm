@@ -130,8 +130,12 @@ def ClientConfig {
 		for p.Len() > 0 && p.ByteAt(0) == b'/' {
 			p = p.Slice(1, p.Len())
 		}
-		if base == "" { return "/" + p }
-		if p == "" { return base }
+		if base == "" {
+			return "/" + p
+		}
+		if p == "" {
+			return base
+		}
 		base + "/" + p
 	}
 
@@ -217,7 +221,11 @@ def Client {
 
 	/// Builds the HTTP request specification for a chat completion request.
 	pub fun BuildChatHttpRequest(self, req: ChatRequest) -> HttpRequestSpec {
-		let accept = if req.stream { "text/event-stream" } else { "application/json" }
+		let accept = if req.stream {
+			"text/event-stream"
+		} else {
+			"application/json"
+		}
 		HttpRequestSpec{
 			method: "POST"
 			url: self.ChatUrl()

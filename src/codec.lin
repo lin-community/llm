@@ -13,9 +13,9 @@ fun WriteToolCall(sb: StringBuilder, tc: ToolCall) {
 	let kind = if tc.kind == "" { "function" } else { tc.kind }
 	AppendJsonString(sb, kind)
 	AppendJsonKey(sb, var needComma, "function")
-	sb.Append("{\"name\":")
+	sb.Append(#"{"name":"#)
 	AppendJsonString(sb, tc.function.name)
-	sb.Append(",\"arguments\":")
+	sb.Append(#","arguments":"#)
 	AppendJsonString(sb, tc.function.arguments)
 	sb.Append("}}")
 }

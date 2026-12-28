@@ -275,25 +275,33 @@ pub struct ChatResponse {
 def ChatResponse {
 	/// Returns the text content of the first choice, or `""` when `choices` is empty.
 	pub fun FirstContent(self) -> String {
-		if self.choices.Len() == 0 { return "" }
+		if self.choices.Len() == 0 {
+			return ""
+		}
 		self.choices[0].message.content
 	}
 
 	/// Returns the `ChatMessage` of the first choice, or `.None` when `choices` is empty.
 	pub fun FirstMessage(self) -> ?ChatMessage {
-		if self.choices.Len() == 0 { return .None }
+		if self.choices.Len() == 0 {
+			return .None
+		}
 		.Some(self.choices[0].message)
 	}
 
 	/// Returns the tool calls of the first choice, or an empty list when absent.
 	pub fun FirstToolCalls(self) -> List[ToolCall] {
-		if self.choices.Len() == 0 { return [] }
+		if self.choices.Len() == 0 {
+			return []
+		}
 		self.choices[0].message.toolCalls
 	}
 
 	/// Returns the `finish_reason` of the first choice, or `""` when `choices` is empty.
 	pub fun FirstFinishReason(self) -> String {
-		if self.choices.Len() == 0 { return "" }
+		if self.choices.Len() == 0 {
+			return ""
+		}
 		self.choices[0].finishReason
 	}
 
@@ -372,7 +380,9 @@ pub struct EmbeddingResponse {
 def EmbeddingResponse {
 	/// Returns the first embedding vector, or an empty list if `data` is empty.
 	pub fun FirstEmbedding(self) -> List[F64] {
-		if self.data.Len() == 0 { return [] }
+		if self.data.Len() == 0 {
+			return []
+		}
 		self.data[0].embedding
 	}
 

@@ -37,7 +37,7 @@ fun TestDecodeChunkedBody(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackChatEmbeddingsModelsAndErrors(t: ^testing.Test) {
-	var server = match http.Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), http.ServerOptions{}) {
+	var server = match http.Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("Bind failed: " + e.ToString())
@@ -55,29 +55,34 @@ fun TestLoopbackChatEmbeddingsModelsAndErrors(t: ^testing.Test) {
 			let auth = req.headers.GetOr("Authorization", "")
 			let org = req.headers.GetOr("OpenAI-Organization", "")
 			let trace = req.headers.GetOr("X-Custom-Trace", "")
-			if req.method != "POST" || req.path != "/v1/chat/completions" || auth != "Bearer sk-test-123" || org != "org-lin" || trace != "trace-42" {
-				return http.Response.New(400, "Bad Request", "{\"error\":{\"message\":\"unexpected request metadata\",\"type\":\"invalid_request_error\"}}")
+			if req.method != "POST" || req.path != "/v1/chat/completions" ||
+					auth != "Bearer sk-test-123" || org != "org-lin" || trace != "trace-42" {
+				return http.Response.New(
+					400,
+					"Bad Request",
+					#"{"error":{"message":"unexpected request metadata","type":"invalid_request_error"}}"#,
+				)
 			}
-			if !req.body.Contains("\"model\":\"gpt-4o-mini\"") {
-				return http.Response.New(400, "Bad Request", "{\"error\":{\"message\":\"missing model\"}}")
+			if !req.body.Contains(#""model":"gpt-4o-mini""#) {
+				return http.Response.New(400, "Bad Request", #"{"error":{"message":"missing model"}}"#)
 			}
-			http.Response.Json("{\"id\":\"chatcmpl-local-1\",\"object\":\"chat.completion\",\"created\":1710000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Pong from loopback!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}")
+			http.Response.Json(#"{"id":"chatcmpl-local-1","object":"chat.completion","created":1710000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Pong from loopback!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}"#)
 		})
 
 		// 2. POST /v1/embeddings
 		_ = server.ServeOne((req: http.Request) => {
 			if req.method != "POST" || req.path != "/v1/embeddings" {
-				return http.Response.New(404, "Not Found", "{\"error\":\"wrong path\"}")
+				return http.Response.New(404, "Not Found", #"{"error":"wrong path"}"#)
 			}
-			http.Response.Json("{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.1,-0.25,0.5]}],\"model\":\"text-embedding-3-small\",\"usage\":{\"prompt_tokens\":3,\"total_tokens\":3}}")
+			http.Response.Json(#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,-0.25,0.5]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":3,"total_tokens":3}}"#)
 		})
 
 		// 3. GET /v1/models
 		_ = server.ServeOne((req: http.Request) => {
 			if req.method != "GET" || req.path != "/v1/models" {
-				return http.Response.New(404, "Not Found", "{\"error\":\"wrong path\"}")
+				return http.Response.New(404, "Not Found", #"{"error":"wrong path"}"#)
 			}
-			http.Response.Json("{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o-mini\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"openai\"}]}")
+			http.Response.Json(#"{"object":"list","data":[{"id":"gpt-4o-mini","object":"model","created":1700000000,"owned_by":"openai"}]}"#)
 		})
 
 		// 4. 429 Rate Limit error response
@@ -89,12 +94,15 @@ fun TestLoopbackChatEmbeddingsModelsAndErrors(t: ^testing.Test) {
 				status: 429
 				statusText: "Too Many Requests"
 				headers: hdrs
-				body: "{\"error\":{\"message\":\"Too many requests\",\"type\":\"rate_limit_error\",\"code\":\"rate_limit_exceeded\"}}"
+				body: #"{"error":{"message":"Too many requests","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#
 			}
 		})
 	}
 
-	let cfg = ClientConfig.Custom("http://127.0.0.1:" + port.ToString() + "/v1/", "sk-test-123").WithOrganization("org-lin").WithHeader("X-Custom-Trace", "trace-42").WithTimeoutMs(5000)
+	let cfg = ClientConfig.Custom("http://127.0.0.1:" + port.ToString() + "/v1/", "sk-test-123")
+		.WithOrganization("org-lin")
+		.WithHeader("X-Custom-Trace", "trace-42")
+		.WithTimeoutMs(5000)
 	let client = Client.New(cfg)
 
 	// 1. Chat
@@ -208,8 +216,20 @@ fun TestLoopbackChatStreamChunkedSse(t: ^testing.Test) {
 			_ = c.Read(reqBuf, 8192)
 			let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
 			_ = c.Write(head.Bytes())
-			let c1 = ": keepalive\n\ndata: {\"id\":\"chatcmpl-st1\",\"object\":\"chat.completion.chunk\",\"created\":1710000300,\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Stream \"},\"finish_reason\":null}]}\n\n"
-			let c2 = "data: {\"id\":\"chatcmpl-st1\",\"object\":\"chat.completion.chunk\",\"created\":1710000300,\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"works!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+			let c1 = """
+				: keepalive
+
+				data: {"id":"chatcmpl-st1","object":"chat.completion.chunk","created":1710000300,"model":"llama3","choices":[{"index":0,"delta":{"role":"assistant","content":"Stream "},"finish_reason":null}]}
+
+
+				"""
+			let c2 = """
+				data: {"id":"chatcmpl-st1","object":"chat.completion.chunk","created":1710000300,"model":"llama3","choices":[{"index":0,"delta":{"content":"works!"},"finish_reason":"stop"}]}
+
+				data: [DONE]
+
+
+				"""
 			_ = c.Write(FormatHttpChunk(c1).Bytes())
 			_ = c.Write(FormatHttpChunk(c2).Bytes())
 			_ = c.Write("0\r\n\r\n".Bytes())
@@ -218,7 +238,10 @@ fun TestLoopbackChatStreamChunkedSse(t: ^testing.Test) {
 
 	let client = Client.Custom("http://127.0.0.1:" + port.ToString() + "/v1", "")
 	let seenDeltas: List[String] = []
-	match client.ChatStream(ChatRequest.New("llama3", [ChatMessage.User("stream please")]), (chunk: ChatChunk) => { seenDeltas.Push(chunk.FirstDeltaContent()) }) {
+	match client.ChatStream(
+		ChatRequest.New("llama3", [ChatMessage.User("stream please")]),
+		(chunk: ChatChunk) => { seenDeltas.Push(chunk.FirstDeltaContent()) },
+	) {
 		.Ok(resp) => {
 			t.Equal(seenDeltas.Len(), 2)
 			t.Equal(seenDeltas[0], "Stream ")
@@ -236,7 +259,7 @@ fun TestLoopbackChatStreamChunkedSse(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
-	var server = match http.Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), http.ServerOptions{}) {
+	var server = match http.Server.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16), http.ServerConfig{}) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("Bind failed: " + e.ToString())
@@ -258,14 +281,22 @@ fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
 				status: 401
 				statusText: "Unauthorized"
 				headers: hdrs
-				body: "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}"
+				body: #"{"error":{"message":"Invalid API key","type":"invalid_request_error","code":"invalid_api_key"}}"#
 			}
 		})
 
 		// 2. Streaming tool call over plain Content-Length SSE
 		_ = server.ServeOne((req: http.Request) => {
 			_ = req
-			let sse = "data: {\"id\":\"chatcmpl-st-tc\",\"object\":\"chat.completion.chunk\",\"created\":1710000400,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"calc\",\"arguments\":\"{\\\"x\\\":\"}}]},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-st-tc\",\"object\":\"chat.completion.chunk\",\"created\":1710000400,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"42}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" + "data: [DONE]\n\n"
+			let sse = #"""
+				data: {"id":"chatcmpl-st-tc","object":"chat.completion.chunk","created":1710000400,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"calc","arguments":"{\"x\":"}}]},"finish_reason":null}]}
+
+
+				"""# + """
+				data: {"id":"chatcmpl-st-tc","object":"chat.completion.chunk","created":1710000400,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]},"finish_reason":"tool_calls"}]}
+
+
+				""" + "data: [DONE]\n\n"
 			let hdrs: Map[String, String] = [:]
 			hdrs.Set("Content-Type", "text/event-stream")
 			http.Response{
@@ -289,7 +320,10 @@ fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
 	}
 
 	let toolChunks: List[ChatChunk] = []
-	match client.ChatStream(ChatRequest.New("gpt-4o", [ChatMessage.User("compute")]), (c: ChatChunk) => { toolChunks.Push(c) }) {
+	match client.ChatStream(
+		ChatRequest.New("gpt-4o", [ChatMessage.User("compute")]),
+		(c: ChatChunk) => { toolChunks.Push(c) },
+	) {
 		.Ok(resp) => {
 			t.Equal(toolChunks.Len(), 2)
 			t.Equal(resp.FirstFinishReason(), "tool_calls")
@@ -297,7 +331,7 @@ fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
 			t.Equal(calls.Len(), 1)
 			t.Equal(calls[0].id, "call_9")
 			t.Equal(calls[0].function.name, "calc")
-			t.Equal(calls[0].function.arguments, "{\"x\":42}")
+			t.Equal(calls[0].function.arguments, #"{"x":42}"#)
 		}
 		.Err(e) => t.Fail("ChatStream tool call failed: " + e.Format())
 	}

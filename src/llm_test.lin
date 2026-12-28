@@ -28,7 +28,9 @@ fun TestClientConfigAndUrlNormalization(t: ^testing.Test) {
 	t.Equal(custom.EndpointUrl("///models"), "https://gateway.example.com/v1/models")
 
 	// Builder immutability & header sanitization
-	let derived = custom.WithOrganization("org-123").WithTimeoutMs(15000).WithHeader("X-Trace", "abc\r\nInjected: bad")
+	let derived = custom.WithOrganization("org-123")
+		.WithTimeoutMs(15000)
+		.WithHeader("X-Trace", "abc\r\nInjected: bad")
 	t.Equal(custom.organization, "")
 	t.Equal(custom.timeoutMs, DEFAULT_TIMEOUT_MS)
 	t.Assert(!custom.extraHeaders.Has("X-Trace"), "parent config extraHeaders must not be mutated")
@@ -61,7 +63,7 @@ fun TestClientConfigAndUrlNormalization(t: ^testing.Test) {
 
 @Test
 fun TestJsonParserEdgeCases(t: ^testing.Test) {
-	let sample = "{\"int\":-42,\"float\":0.75,\"sci\":-1.25e-4,\"big\":2.5E+3,\"bool\":true,\"nil\":null,\"esc\":\"a\\nb\\tc\\\"d\\\\e\\/f\\u0041\\u4E2D\\uD83D\\uDE80\"}"
+	let sample = #"{"int":-42,"float":0.75,"sci":-1.25e-4,"big":2.5E+3,"bool":true,"nil":null,"esc":"a\nb\tc\"d\\e\/f\u0041\u4E2D\uD83D\uDE80"}"#
 	let parsed = match ParseJson(sample) {
 		.Ok(v) => *v
 		.Err(e) => {
@@ -94,7 +96,17 @@ fun TestJsonParserEdgeCases(t: ^testing.Test) {
 	t.Equal(JFieldStr(parsed, "esc", ""), "a\nb\tc\"d\\e/fA中🚀")
 
 	// Reject malformed JSON inputs
-	let badInputs: List[String] = ["", "{\"a\": 01}", "{\"a\": 1} trailing", "{\"a\": \"unterminated}", "{\"a\" 1}", "{\"a\": \"\\x\"}", "{\"a\": 1.}", "{\"a\": 1e}", "[1, 2,]"]
+	let badInputs: List[String] = [
+		"",
+		#"{"a": 01}"#,
+		#"{"a": 1} trailing"#,
+		#"{"a": "unterminated}"#,
+		#"{"a" 1}"#,
+		#"{"a": "\x"}"#,
+		#"{"a": 1.}"#,
+		#"{"a": 1e}"#,
+		"[1, 2,]",
+	]
 	var i = 0
 	for i < badInputs.Len() {
 		if let .Ok(_) = ParseJson(badInputs[i]) {
@@ -106,10 +118,27 @@ fun TestJsonParserEdgeCases(t: ^testing.Test) {
 
 @Test
 fun TestChatRequestEncodingAndToolCalling(t: ^testing.Test) {
-	let weatherSchema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
-	let tools: List[ToolDef] = [ToolDef.Function("get_weather", "Get current weather for a city", weatherSchema)]
-	let msgs: List[ChatMessage] = [ChatMessage.System("You are concise."), ChatMessage.User("Weather in \"Tokyo\"?\nLine 2"), ChatMessage.AssistantToolCalls("", [ToolCall.Function("call_1", "get_weather", "{\"city\":\"Tokyo\"}")]), ChatMessage.Tool("call_1", "{\"temp_c\":22}").WithName("get_weather")]
-	let req = ChatRequest.New("gpt-4o", msgs).WithTemperature(0.25).WithTopP(0.9).WithMaxTokens(512).WithStop(["END", "\n\n"]).WithTools(tools).WithResponseFormat(ResponseFormat.JsonObject())
+	let weatherSchema = #"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#
+	let tools: List[ToolDef] = [
+		ToolDef.Function("get_weather", "Get current weather for a city", weatherSchema),
+	]
+	let msgs: List[ChatMessage] = [
+		ChatMessage.System("You are concise."),
+		ChatMessage.User(#"Weather in "Tokyo"?\#nLine 2"#),
+		ChatMessage.AssistantToolCalls(
+			"",
+			[ToolCall.Function("call_1", "get_weather", #"{"city":"Tokyo"}"#)],
+		),
+		ChatMessage.Tool("call_1", #"{"temp_c":22}"#)
+			.WithName("get_weather"),
+	]
+	let req = ChatRequest.New("gpt-4o", msgs)
+		.WithTemperature(0.25)
+		.WithTopP(0.9)
+		.WithMaxTokens(512)
+		.WithStop(["END", "\n\n"])
+		.WithTools(tools)
+		.WithResponseFormat(ResponseFormat.JsonObject())
 
 	let encoded = req.ToJson()
 	let root = match ParseJson(encoded) {
@@ -140,7 +169,7 @@ fun TestChatRequestEncodingAndToolCalling(t: ^testing.Test) {
 		let arr = (*mv).AsArr() ?? []
 		t.Equal(arr.Len(), 4)
 		let m1 = *arr[1]
-		t.Equal(JFieldStr(m1, "content", ""), "Weather in \"Tokyo\"?\nLine 2")
+		t.Equal(JFieldStr(m1, "content", ""), #"Weather in "Tokyo"?\#nLine 2"#)
 		// Assistant message with only toolCalls must encode content as null
 		let m2 = *arr[2]
 		if let .Some(c2) = m2.Get("content") {
@@ -157,7 +186,9 @@ fun TestChatRequestEncodingAndToolCalling(t: ^testing.Test) {
 	}
 
 	// Verify JsonSchema response format serialization
-	let schemaReq = ChatRequest.New("gpt-4o-mini", [ChatMessage.User("hi")]).WithResponseFormat(ResponseFormat.JsonSchema("answer", "{\"type\":\"object\"}", true)).WithStream(true)
+	let schemaReq = ChatRequest.New("gpt-4o-mini", [ChatMessage.User("hi")])
+		.WithResponseFormat(ResponseFormat.JsonSchema("answer", #"{"type":"object"}"#, true))
+		.WithStream(true)
 	let sRoot = match ParseJson(schemaReq.ToJson()) {
 		.Ok(v) => *v
 		.Err(e) => {
@@ -185,7 +216,7 @@ fun TestChatRequestEncodingAndToolCalling(t: ^testing.Test) {
 
 @Test
 fun TestChatResponseDecoding(t: ^testing.Test) {
-	let raw = "{\"id\":\"chatcmpl-123\",\"object\":\"chat.completion\",\"created\":1710000000,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello from Lin!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}"
+	let raw = #"{"id":"chatcmpl-123","object":"chat.completion","created":1710000000,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hello from Lin!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}"#
 	let resp = match ChatResponse.FromJson(raw) {
 		.Ok(r) => r
 		.Err(e) => {
@@ -203,7 +234,7 @@ fun TestChatResponseDecoding(t: ^testing.Test) {
 	t.Equal(resp.usage.totalTokens, 16)
 
 	// Tool call response with null content
-	let toolRaw = "{\"id\":\"chatcmpl-tc\",\"object\":\"chat.completion\",\"created\":1710000001,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"lin lang\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"total_tokens\":30}}"
+	let toolRaw = #"{"id":"chatcmpl-tc","object":"chat.completion","created":1710000001,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_abc","type":"function","function":{"name":"search","arguments":"{\"q\":\"lin lang\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}"#
 	let tcResp = match DecodeChatResponse(toolRaw) {
 		.Ok(r) => r
 		.Err(e) => {
@@ -218,10 +249,10 @@ fun TestChatResponseDecoding(t: ^testing.Test) {
 	t.Equal(calls[0].id, "call_abc")
 	t.Equal(calls[0].kind, "function")
 	t.Equal(calls[0].function.name, "search")
-	t.Equal(calls[0].function.arguments, "{\"q\":\"lin lang\"}")
+	t.Equal(calls[0].function.arguments, #"{"q":"lin lang"}"#)
 
 	// Empty choices edge case
-	let emptyResp = match DecodeChatResponse("{\"id\":\"c0\",\"model\":\"m\",\"choices\":[]}") {
+	let emptyResp = match DecodeChatResponse(#"{"id":"c0","model":"m","choices":[]}"#) {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("empty choices decode failed: " + e.Format())
@@ -252,7 +283,9 @@ fun TestChatResponseDecoding(t: ^testing.Test) {
 
 @Test
 fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
-	let single = EmbeddingRequest.Single("text-embedding-3-small", "hello world").WithDimensions(3).WithEncodingFormat("float")
+	let single = EmbeddingRequest.Single("text-embedding-3-small", "hello world")
+		.WithDimensions(3)
+		.WithEncodingFormat("float")
 	let sJson = single.ToJson()
 	let sObj = match ParseJson(sJson) {
 		.Ok(v) => *v
@@ -283,7 +316,7 @@ fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
 		t.Fail("missing batch input array")
 	}
 
-	let embRaw = "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[-0.006929,0.015,1.25e-3]}],\"model\":\"text-embedding-3-small\",\"usage\":{\"prompt_tokens\":5,\"total_tokens\":5}}"
+	let embRaw = #"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[-0.006929,0.015,1.25e-3]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":5,"total_tokens":5}}"#
 	let embResp = match EmbeddingResponse.FromJson(embRaw) {
 		.Ok(r) => r
 		.Err(e) => {
@@ -299,7 +332,7 @@ fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
 	t.Assert(ApproxEq(vec[1], 0.015, 1e-9), "vec[1] mismatch")
 	t.Assert(ApproxEq(vec[2], 0.00125, 1e-9), "vec[2] mismatch")
 
-	let modelsRaw = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"openai\"},{\"id\":\"deepseek-chat\",\"object\":\"model\",\"created\":1700000001,\"owned_by\":\"deepseek\"}]}"
+	let modelsRaw = #"{"object":"list","data":[{"id":"gpt-4o","object":"model","created":1700000000,"owned_by":"openai"},{"id":"deepseek-chat","object":"model","created":1700000001,"owned_by":"deepseek"}]}"#
 	let modelsResp = match ListModelsResponse.FromJson(modelsRaw) {
 		.Ok(r) => r
 		.Err(e) => {
@@ -314,7 +347,7 @@ fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
 	t.Equal(modelsResp.data[1].ownedBy, "deepseek")
 
 	// Reject non-numeric embedding element
-	match DecodeEmbeddingResponse("{\"data\":[{\"index\":0,\"embedding\":[\"bad\"]}]}") {
+	match DecodeEmbeddingResponse(#"{"data":[{"index":0,"embedding":["bad"]}]}"#) {
 		.Ok(_) => t.Fail("expected parse error for non-numeric embedding")
 		.Err(e) => t.Equal(e.kind, .Parse)
 	}
@@ -322,7 +355,7 @@ fun TestEmbeddingsAndListModelsCodec(t: ^testing.Test) {
 
 @Test
 fun TestErrorResponseParsing(t: ^testing.Test) {
-	let authBody = "{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"}}"
+	let authBody = #"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#
 	let e401 = ParseErrorResponse(401, authBody)
 	t.Equal(e401.kind, .Api)
 	t.Equal(e401.kind.ToString(), "api")
@@ -336,14 +369,14 @@ fun TestErrorResponseParsing(t: ^testing.Test) {
 	t.Assert(e401.Format().Contains("401"), "Format should include status")
 	t.Assert(e401.Format().Contains("invalid_api_key"), "Format should include code")
 
-	let rlBody = "{\"error\":{\"message\":\"Rate limit reached\",\"type\":\"tokens\",\"param\":\"model\",\"code\":\"rate_limit_exceeded\"}}"
+	let rlBody = #"{"error":{"message":"Rate limit reached","type":"tokens","param":"model","code":"rate_limit_exceeded"}}"#
 	let e429 = ParseErrorResponse(429, rlBody)
 	t.Assert(e429.IsRateLimit(), "expected IsRateLimit")
 	t.Assert(e429.IsRetryable(), "429 should be retryable")
 	t.Equal(e429.param, "model")
 
 	// Ollama style {"error": "model not found"}
-	let ollamaErr = ParseErrorResponse(404, "{\"error\":\"model 'llama3' not found\"}")
+	let ollamaErr = ParseErrorResponse(404, #"{"error":"model 'llama3' not found"}"#)
 	t.Equal(ollamaErr.status, 404)
 	t.Equal(ollamaErr.message, "model 'llama3' not found")
 
@@ -363,10 +396,10 @@ fun TestSseParserLinesCommentsAndChunkSplits(t: ^testing.Test) {
 		.Comment(c) => t.Equal(c, "keep-alive")
 		_ => t.Fail("expected Comment")
 	}
-	match ParseSseLine("data: {\"a\":\"b:c\"}") {
+	match ParseSseLine(#"data: {"a":"b:c"}"#) {
 		.Field(k, v) => {
 			t.Equal(k, "data")
-			t.Equal(v, "{\"a\":\"b:c\"}")
+			t.Equal(v, #"{"a":"b:c"}"#)
 		}
 		_ => t.Fail("expected Field")
 	}
@@ -414,7 +447,19 @@ fun TestSseParserLinesCommentsAndChunkSplits(t: ^testing.Test) {
 
 @Test
 fun TestSseStreamAccumulationContentReasoningAndToolCalls(t: ^testing.Test) {
-	let streamText = ": OPENROUTER PROCESSING\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Thinking...\"},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello, \"},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-s1\",\"object\":\"chat.completion.chunk\",\"created\":1710000100,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Lin!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n" + "data: [DONE]\n\n"
+	let streamText = ": OPENROUTER PROCESSING\n\n" + """
+		data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","created":1710000100,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Thinking..."},"finish_reason":null}]}
+
+
+		""" + """
+		data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","created":1710000100,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Hello, "},"finish_reason":null}]}
+
+
+		""" + """
+		data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","created":1710000100,"model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"Lin!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}
+
+
+		""" + "data: [DONE]\n\n"
 
 	var parser = SseParser.New()
 	var acc = StreamAccumulator.New()
@@ -446,7 +491,19 @@ fun TestSseStreamAccumulationContentReasoningAndToolCalls(t: ^testing.Test) {
 	t.Equal(resp.usage.totalTokens, 10)
 
 	// Interleaved streaming tool calls across two tool indices
-	let toolStream = "data: {\"id\":\"chatcmpl-tc2\",\"object\":\"chat.completion.chunk\",\"created\":1710000200,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-tc2\",\"object\":\"chat.completion.chunk\",\"created\":1710000200,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"UTC\\\"}\"}}]},\"finish_reason\":null}]}\n\n" + "data: {\"id\":\"chatcmpl-tc2\",\"object\":\"chat.completion.chunk\",\"created\":1710000200,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" + "data: [DONE]\n\n"
+	let toolStream = #"""
+		data: {"id":"chatcmpl-tc2","object":"chat.completion.chunk","created":1710000200,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":null}]}
+
+
+		"""# + #"""
+		data: {"id":"chatcmpl-tc2","object":"chat.completion.chunk","created":1710000200,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{\"tz\":\"UTC\"}"}}]},"finish_reason":null}]}
+
+
+		"""# + #"""
+		data: {"id":"chatcmpl-tc2","object":"chat.completion.chunk","created":1710000200,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}
+
+
+		"""# + "data: [DONE]\n\n"
 
 	let tcResp = match AccumulateStream(toolStream) {
 		.Ok(r) => r
@@ -461,10 +518,10 @@ fun TestSseStreamAccumulationContentReasoningAndToolCalls(t: ^testing.Test) {
 	t.Equal(calls.Len(), 2)
 	t.Equal(calls[0].id, "call_0")
 	t.Equal(calls[0].function.name, "get_weather")
-	t.Equal(calls[0].function.arguments, "{\"city\":\"Paris\"}")
+	t.Equal(calls[0].function.arguments, #"{"city":"Paris"}"#)
 	t.Equal(calls[1].id, "call_1")
 	t.Equal(calls[1].function.name, "get_time")
-	t.Equal(calls[1].function.arguments, "{\"tz\":\"UTC\"}")
+	t.Equal(calls[1].function.arguments, #"{"tz":"UTC"}"#)
 
 	// Reject malformed streaming chunk JSON
 	match ParseChatChunk("{broken") {

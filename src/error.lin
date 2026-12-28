@@ -59,7 +59,14 @@ pub struct LlmError {
 
 def LlmError {
 	/// Constructs an HTTP/API error with OpenAI error fields.
-	pub fun Api(status: I64, errorType: String, code: String, param: String, message: String, rawBody: String) -> LlmError {
+	pub fun Api(
+		status: I64,
+		errorType: String,
+		code: String,
+		param: String,
+		message: String,
+		rawBody: String,
+	) -> LlmError {
 		LlmError{
 			kind: .Api
 			status: status
@@ -122,8 +129,10 @@ def LlmError {
 
 	/// Returns `true` if the failure is typically transient (`429`, `5xx`, or transport failure).
 	pub fun IsRetryable(self) -> Bool {
-		if self.kind == .Transport { return true }
-		self.status == 429 || self.status >= 500 && self.status < 600
+		if self.kind == .Transport {
+			return true
+		}
+		self.status == 429 || (self.status >= 500 && self.status < 600)
 	}
 
 	/// Formats a concise diagnostic summary of this error.
@@ -181,9 +190,15 @@ pub fun ParseErrorResponse(status: I64, body: String) -> LlmError {
 				}
 			}
 			let topMsg = JFieldStr(root, "message", "")
-			if topMsg != "" { return LlmError.Api(status, "", "", "", topMsg, body) }
+			if topMsg != "" {
+				return LlmError.Api(status, "", "", "", topMsg, body)
+			}
 		}
 	}
-	let fallback = if trimmed != "" { trimmed } else { "HTTP " + status.ToString() }
+	let fallback = if trimmed != "" {
+		trimmed
+	} else {
+		"HTTP " + status.ToString()
+	}
 	LlmError.Api(status, "", "", "", fallback, body)
 }

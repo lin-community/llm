@@ -26,7 +26,9 @@ def JVal {
 			.Obj(entries) => {
 				var i = 0
 				for i < entries.Len() {
-					if entries[i].key == key { return .Some(entries[i].val) }
+					if entries[i].key == key {
+						return .Some(entries[i].val)
+					}
 					i += 1
 				}
 				.None
@@ -112,9 +114,15 @@ fun JFieldI64(obj: JVal, key: String, fallback: I64) -> I64 {
 }
 
 fun HexDigitVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
-	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
 	-1
 }
 
@@ -129,17 +137,17 @@ fun AppendUtf8CodePoint(sb: StringBuilder, cp: I64) {
 	if cp < 0x80 {
 		sb.AppendByte(cp as U8)
 	} else if cp < 0x800 {
-		sb.AppendByte((0xC0 | cp >> 6) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xC0 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else if cp < 0x10000 {
-		sb.AppendByte((0xE0 | cp >> 12) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xE0 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	} else {
-		sb.AppendByte((0xF0 | cp >> 18) as U8)
-		sb.AppendByte((0x80 | cp >> 12 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp >> 6 & 0x3F) as U8)
-		sb.AppendByte((0x80 | cp & 0x3F) as U8)
+		sb.AppendByte((0xF0 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 12) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | ((cp >> 6) & 0x3F)) as U8)
+		sb.AppendByte((0x80 | (cp & 0x3F)) as U8)
 	}
 }
 
@@ -171,15 +179,25 @@ def JParser {
 			.Some(c) => c
 			.None => return .Err("json: unexpected end of input")
 		}
-		if b == b'n' { return self.ParseNull() }
-		if b == b't' || b == b'f' { return self.ParseBool() }
+		if b == b'n' {
+			return self.ParseNull()
+		}
+		if b == b't' || b == b'f' {
+			return self.ParseBool()
+		}
 		if b == b'"' {
 			let s = try self.ParseString()
 			return .Ok(box JVal.Str(s))
 		}
-		if b == b'[' { return self.ParseArray() }
-		if b == b'{' { return self.ParseObject() }
-		if b == b'-' || b >= b'0' && b <= b'9' { return self.ParseNumber() }
+		if b == b'[' {
+			return self.ParseArray()
+		}
+		if b == b'{' {
+			return self.ParseObject()
+		}
+		if b == b'-' || (b >= b'0' && b <= b'9') {
+			return self.ParseNumber()
+		}
 		.Err("json: unexpected character at byte " + self.pos.ToString())
 	}
 
@@ -253,7 +271,8 @@ def JParser {
 		if self.pos < self.src.Len() && (self.src.ByteAt(self.pos) == b'e' || self.src.ByteAt(self.pos) == b'E') {
 			isFloat = true
 			self.pos += 1
-			if self.pos < self.src.Len() && (self.src.ByteAt(self.pos) == b'+' || self.src.ByteAt(self.pos) == b'-') {
+			if self.pos < self.src.Len() &&
+					(self.src.ByteAt(self.pos) == b'+' || self.src.ByteAt(self.pos) == b'-') {
 				self.pos += 1
 			}
 			let expStart = self.pos
@@ -293,7 +312,7 @@ def JParser {
 			if d < 0 {
 				return .Err("json: invalid hex digit in \\uXXXX escape at byte " + (self.pos + i).ToString())
 			}
-			val = val << 4 | d
+			val = (val << 4) | d
 			i += 1
 		}
 		self.pos += 4
@@ -341,11 +360,13 @@ def JParser {
 				} else if esc == b'u' {
 					let u1 = try self.ParseHex4()
 					if u1 >= 0xD800 && u1 <= 0xDBFF {
-						if self.pos + 2 <= self.src.Len() && self.src.ByteAt(self.pos) == b'\\' && self.src.ByteAt(self.pos + 1) == b'u' {
+						if self.pos + 2 <= self.src.Len() &&
+								self.src.ByteAt(self.pos) == b'\\' &&
+								self.src.ByteAt(self.pos + 1) == b'u' {
 							self.pos += 2
 							let u2 = try self.ParseHex4()
 							if u2 >= 0xDC00 && u2 <= 0xDFFF {
-								let cp = 0x10000 + (u1 - 0xD800 << 10 | u2 - 0xDC00)
+								let cp = 0x10000 + (((u1 - 0xD800) << 10) | u2 - 0xDC00)
 								AppendUtf8CodePoint(sb, cp)
 							} else {
 								AppendUtf8CodePoint(sb, 0xFFFD)
@@ -465,9 +486,9 @@ fun AppendJsonString(sb: StringBuilder, s: String) {
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b'"' {
-			sb.Append("\\\"")
+			sb.Append(#"\""#)
 		} else if b == b'\\' {
-			sb.Append("\\\\")
+			sb.Append(#"\\"#)
 		} else if b == 0x08 {
 			sb.Append("\\b")
 		} else if b == 0x0C {
@@ -481,7 +502,7 @@ fun AppendJsonString(sb: StringBuilder, s: String) {
 		} else if b < 0x20 {
 			let n = b as I64
 			sb.Append("\\u00")
-			sb.AppendByte(HexCharLower(n >> 4 & 0xF))
+			sb.AppendByte(HexCharLower((n >> 4) & 0xF))
 			sb.AppendByte(HexCharLower(n & 0xF))
 		} else {
 			sb.AppendByte(b)

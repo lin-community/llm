@@ -11,13 +11,19 @@ import std.time
 
 fun ResolveTempDir() -> String {
 	if let .Some(v) = os.LookupEnv("TMPDIR") {
-		if v != "" { return v }
+		if v != "" {
+			return v
+		}
 	}
 	if let .Some(v) = os.LookupEnv("TEMP") {
-		if v != "" { return v }
+		if v != "" {
+			return v
+		}
 	}
 	if let .Some(v) = os.LookupEnv("TMP") {
-		if v != "" { return v }
+		if v != "" {
+			return v
+		}
 	}
 	_ = fs.EnsureDir(".lin/tmp")
 	".lin/tmp"
@@ -25,7 +31,11 @@ fun ResolveTempDir() -> String {
 
 fun StageCurlBody(body: String) -> String ! LlmError {
 	let dir = ResolveTempDir()
-	let sep = if dir.EndsWith("/") || dir.EndsWith("\\") { "" } else { "/" }
+	let sep = if dir.EndsWith("/") || dir.EndsWith("\\") {
+		""
+	} else {
+		"/"
+	}
 	let path = dir + sep + "lin_llm_body_" + time.NowNanos().ToString() + ".tmp"
 	if let .Err(e) = fs.WriteText(path, body) {
 		return .Err(LlmError.Transport("https: failed to stage request body: " + e.ToString()))
@@ -35,12 +45,18 @@ fun StageCurlBody(body: String) -> String ! LlmError {
 
 fun FindSubstr(s: String, needle: String) -> I64 {
 	let n = needle.Len()
-	if n == 0 { return 0 }
-	if n > s.Len() { return -1 }
+	if n == 0 {
+		return 0
+	}
+	if n > s.Len() {
+		return -1
+	}
 	var i = 0
 	let limit = s.Len() - n
 	for i <= limit {
-		if s.Slice(i, i + n) == needle { return i }
+		if s.Slice(i, i + n) == needle {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -51,7 +67,9 @@ fun UnwrapFinalHttpResponse(raw: String) -> String {
 	for {
 		let rem = raw.Slice(start, raw.Len())
 		let sep = FindSubstr(rem, "\r\n\r\n")
-		if sep < 0 { break }
+		if sep < 0 {
+			break
+		}
 		let after = start + sep + 4
 		if after + 5 <= raw.Len() && raw.Slice(after, after + 5) == "HTTP/" {
 			start = after
@@ -106,7 +124,11 @@ fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
 
 	if !out.IsSuccess() {
 		let detail = out.stderr.Trim()
-		let msg = if detail != "" { "https: curl exited with status " + out.status.ToString() + ": " + detail } else { "https: curl exited with status " + out.status.ToString() }
+		let msg = if detail != "" {
+			"https: curl exited with status " + out.status.ToString() + ": " + detail
+		} else {
+			"https: curl exited with status " + out.status.ToString()
+		}
 		return .Err(LlmError.Transport(msg))
 	}
 	let finalRaw = UnwrapFinalHttpResponse(out.stdout)
