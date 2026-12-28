@@ -86,28 +86,40 @@ def SseParser {
 	}
 
 	fun DispatchEvent(var self) -> ?SseEvent {
-		if self.dataLines.Len() == 0 {
+		let n = self.dataLines.Len()
+		if n == 0 {
 			self.eventType = ""
 			self.retry = .None
 			return .None
 		}
-		let sb = StringBuilder.New()
-		var i = 0
-		for i < self.dataLines.Len() {
-			if i > 0 {
-				sb.AppendByte(b'\n')
+		let payload = if n == 1 {
+			self.dataLines[0]
+		} else {
+			var est: I64 = n - 1
+			var k: I64 = 0
+			for k < n {
+				est += self.dataLines[k].Len()
+				k += 1
 			}
-			sb.Append(self.dataLines[i])
-			i += 1
+			let sb = StringBuilder.WithCapacity(est)
+			var i = 0
+			for i < n {
+				if i > 0 {
+					sb.AppendByte(b'\n')
+				}
+				sb.Append(self.dataLines[i])
+				i += 1
+			}
+			sb.Build()
 		}
 		let ev = SseEvent{
 			event: self.eventType
-			data: sb.Build()
+			data: payload
 			id: self.lastEventId
 			retry: self.retry
 		}
 		self.eventType = ""
-		self.dataLines = []
+		self.dataLines.Clear()
 		self.retry = .None
 		.Some(ev)
 	}
