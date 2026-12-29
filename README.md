@@ -1,13 +1,20 @@
+English | [简体中文](README.zh-CN.md)
+
 # llm
 
 Pure-Lin multi-provider LLM HTTP/HTTPS API client for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 Works out of the box with **OpenAI**, **Anthropic (Claude Messages API)**, **Google Gemini (GenerateContent API)**, **DeepSeek**, **Ollama**, and any custom OpenAI-compatible gateway (vLLM, LM Studio, OpenRouter, LiteLLM, etc.).
 
+## Requirements
+
+- Lin `>= 0.22.0`
+- Pure-Lin dependency: `"lin-community/tls" = ">=0.5.0"`
+
 ## Features
 
-- **100% Pure Lin (`[pure]`), Native TLS 1.3**: Built strictly on pure-Lin `lin-community/tls` with zero FFI and zero `curl` subprocesses. Core models, RFC 8259 JSON codec (with `F64` decimals/exponents and UTF-16 surrogate escapes), Anthropic/Gemini codecs, error parser, and SSE streaming parser are completely target-independent (`wasm32-wasi` verified).
-- **Multi-Provider Presets & Custom Endpoints**: `ClientConfig.OpenAI`, `ClientConfig.Anthropic`, `ClientConfig.Gemini`, `ClientConfig.DeepSeek`, `ClientConfig.Ollama`, `ClientConfig.OllamaAt`, and `ClientConfig.Custom` with URL normalization, `organization`, `timeoutMs`, custom `rootCaPem`, and sanitized `extraHeaders`.
+- **100% Pure Lin (`[pure]`), Native TLS 1.3**: Built strictly on pure-Lin `lin-community/tls` with zero FFI and zero `curl` subprocesses. Core models, RFC 8259 JSON codec (with `F64` decimals/exponents and UTF-16 surrogate escapes), Anthropic/Gemini codecs, error parser, and SSE streaming parser are target-independent (verified on `native`, `x86_64-linux`, and `wasm32-wasi`).
+- **Multi-Provider Presets & Custom Endpoints**: `ClientConfig.OpenAI`, `ClientConfig.Anthropic`, `ClientConfig.Gemini`, `ClientConfig.DeepSeek`, `ClientConfig.Ollama`, `ClientConfig.OllamaAt`, and `ClientConfig.Custom` with URL normalization, `WithOrganization`, `WithTimeoutMs`, `WithRootCaPem`, and sanitized `WithHeader`.
 - **Full OpenAI-Compatible, Anthropic & Gemini Models**:
   - `ChatMessage` (`System`, `User`, `Assistant`, `AssistantToolCalls`, `Tool`)
   - Function / Tool calling (`ToolDef`, `ToolCall`, streaming `ToolCallDelta`)
@@ -23,13 +30,13 @@ Works out of the box with **OpenAI**, **Anthropic (Claude Messages API)**, **Goo
 - **HTTP/1.1 & Native Pure-Lin TLS 1.3 HTTPS Transport (`@When(BuildTarget.HAS_NET)`)**:
   - `Client.Chat`, `Client.ChatStream`, `Client.AnthropicChat`, `Client.AnthropicChatStream`, `Client.GeminiGenerate`, `Client.GeminiGenerateStream`, `Client.Embeddings`, and `Client.ListModels`
   - Native `std.net` HTTP/1.1 client with `Content-Length` and RFC 9112 `Transfer-Encoding: chunked` streaming for `http://` endpoints (Ollama, vLLM, local proxies)
-  - Native pure-Lin `tls.TlsClient.Connect` TLS 1.3 HTTPS/1.1 + incremental SSE streaming for `https://` endpoints (strict X.509 & system/custom Root CA verification, zero `curl`)
+  - Native pure-Lin `tls` TLS 1.3 HTTPS/1.1 + incremental SSE streaming for `https://` endpoints (strict X.509 & system/custom Root CA verification, zero `curl`)
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/llm" = "0.1.3"
+"lin-community/llm" = "0.1.4"
 ```
 
 ```bash
@@ -90,6 +97,28 @@ pub fun Main() -> I64 {
 			1
 		}
 	}
+}
+```
+
+### Anthropic Messages & Google Gemini
+
+```lin
+import std.os
+import llm
+
+pub fun AnthropicAndGeminiExample() -> Unit ! llm.LlmError {
+	let claude = llm.Client.Anthropic(os.Env("ANTHROPIC_API_KEY"))
+	let aResp = try claude.AnthropicChat(
+		llm.ChatRequest.New("claude-sonnet-4-20250514", [llm.ChatMessage.User("Hello Claude")]),
+	)
+	Println(aResp.FirstContent())
+
+	let gemini = llm.Client.Gemini(os.Env("GEMINI_API_KEY"))
+	let gResp = try gemini.GeminiGenerate(
+		llm.ChatRequest.New("gemini-2.5-flash", [llm.ChatMessage.User("Hello Gemini")]),
+	)
+	Println(gResp.FirstContent())
+	.Ok(.())
 }
 ```
 
