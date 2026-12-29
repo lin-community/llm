@@ -36,7 +36,7 @@
 
 ```toml
 [dependencies]
-"lin-community/llm" = "0.1.4"
+"lin-community/llm" = "0.1.6"
 ```
 
 ```bash
@@ -170,6 +170,17 @@ pub fun ParseRecordedSse(rawSse: String) -> llm.ChatResponse ! llm.LlmError {
 	llm.AccumulateStream(rawSse)
 }
 ```
+
+## 基准测试
+
+在 `aarch64-macos`（`Lin 0.22.0-rc.1`，100% 安全纯 Lin / 零 `unsafe`）下运行 `lin bench . --samples 5 --time 200ms` 实测结果：
+
+| Benchmark | `0.1.5` 基线 | `0.1.6` 优化后 | 加速比 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchSseEventParsing` | `1.6 us` (`340.1 MB/s`) | `1.5 us` | `1.07x` | `379.1 MB/s` | `465 B` | `5` |
+| `BenchSseStreamAccumulate` | `42.4 us` (`14.7 KB / 287a`) | `11.9 us` | `3.56x` | `83.0 MB/s` | `2.6 KB` | `23` |
+| `BenchChatRequestEncode` | `5.0 us` (`2.0 KB / 7a`) | `1.7 us` | `2.94x` | `383.4 MB/s` | `2.3 KB` | `3` |
+| `BenchChatResponseDecode` | `14.5 us` (`4.5 KB / 105a`) | `3.7 us` | `3.92x` | `100.7 MB/s` | `444 B` | `8` |
 
 ## 开发与校验
 

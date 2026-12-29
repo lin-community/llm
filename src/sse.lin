@@ -14,20 +14,22 @@ pub enum SseLine {
 
 /// Parses a single SSE line (with line endings already stripped).
 pub fun ParseSseLine(line: String) -> SseLine {
-	if line.Len() == 0 {
+	let raw = line.Bytes()
+	let n = raw.Len()
+	if n == 0 {
 		return .Blank
 	}
-	if line.ByteAt(0) == b':' {
+	if raw[0] == b':' {
 		var start = 1
-		if line.Len() > 1 && line.ByteAt(1) == b' ' {
+		if n > 1 && raw[1] == b' ' {
 			start = 2
 		}
-		return .Comment(line.Slice(start, line.Len()))
+		return .Comment(line.Slice(start, n))
 	}
 	var colon = -1
 	var i = 0
-	for i < line.Len() {
-		if line.ByteAt(i) == b':' {
+	for i < n {
+		if raw[i] == b':' {
 			colon = i
 			break
 		}
@@ -38,10 +40,10 @@ pub fun ParseSseLine(line: String) -> SseLine {
 	}
 	let field = line.Slice(0, colon)
 	var valStart = colon + 1
-	if valStart < line.Len() && line.ByteAt(valStart) == b' ' {
+	if valStart < n && raw[valStart] == b' ' {
 		valStart += 1
 	}
-	let value = line.Slice(valStart, line.Len())
+	let value = line.Slice(valStart, n)
 	.Field(field, value)
 }
 
@@ -125,36 +127,67 @@ def SseParser {
 	}
 
 	fun ProcessLine(var self, line: String, events: List[SseEvent]) {
-		match ParseSseLine(line) {
-			.Blank => {
-				if let .Some(ev) = self.DispatchEvent() {
-					events.Push(ev)
-				}
+		let raw = line.Bytes()
+		let n = raw.Len()
+		if n == 0 {
+			if let .Some(ev) = self.DispatchEvent() {
+				events.Push(ev)
 			}
-			.Comment(_) => {}
-			.Field(name, value) => {
-				if name == "data" {
-					self.dataLines.Push(value)
-				} else if name == "event" {
-					self.eventType = value
-				} else if name == "id" {
-					var hasNul = false
-					var i = 0
-					for i < value.Len() {
-						if value.ByteAt(i) == 0 {
-							hasNul = true
-							break
-						}
-						i += 1
-					}
-					if !hasNul {
-						self.lastEventId = value
-					}
-				} else if name == "retry" {
-					if let .Some(ms) = ParseNonNegAsciiInt(value) {
-						self.retry = .Some(ms)
-					}
+			return
+		}
+		let b0 = raw[0]
+		if b0 == b':' {
+			return
+		}
+		// Fast path for the most common SSE line: `data:...`
+		if n >= 5 && b0 == b'd' && raw[1] == b'a' && raw[2] == b't' && raw[3] == b'a' && raw[4] == b':' {
+			var valStart = 5
+			if valStart < n && raw[valStart] == b' ' {
+				valStart += 1
+			}
+			self.dataLines.Push(line.Slice(valStart, n))
+			return
+		}
+		var colon = -1
+		var i = 0
+		for i < n {
+			if raw[i] == b':' {
+				colon = i
+				break
+			}
+			i += 1
+		}
+		let fieldLen = if colon < 0 { n } else { colon }
+		let value = if colon < 0 {
+			""
+		} else {
+			var valStart = colon + 1
+			if valStart < n && raw[valStart] == b' ' {
+				valStart += 1
+			}
+			line.Slice(valStart, n)
+		}
+		if fieldLen == 4 && b0 == b'd' && raw[1] == b'a' && raw[2] == b't' && raw[3] == b'a' {
+			self.dataLines.Push(value)
+		} else if fieldLen == 5 && b0 == b'e' && raw[1] == b'v' && raw[2] == b'e' && raw[3] == b'n' && raw[4] == b't' {
+			self.eventType = value
+		} else if fieldLen == 2 && b0 == b'i' && raw[1] == b'd' {
+			let vraw = value.Bytes()
+			var hasNul = false
+			var k = 0
+			for k < vraw.Len() {
+				if vraw[k] == 0u8 {
+					hasNul = true
+					break
 				}
+				k += 1
+			}
+			if !hasNul {
+				self.lastEventId = value
+			}
+		} else if fieldLen == 5 && b0 == b'r' && raw[1] == b'e' && raw[2] == b't' && raw[3] == b'r' && raw[4] == b'y' {
+			if let .Some(ms) = ParseNonNegAsciiInt(value) {
+				self.retry = .Some(ms)
 			}
 		}
 	}
@@ -162,39 +195,39 @@ def SseParser {
 	/// Feeds an arbitrary chunk of SSE bytes (which may split lines or events mid-way)
 	/// and returns all complete `SseEvent`s parsed so far.
 	pub fun Feed(var self, chunk: String) -> List[SseEvent] {
-		let events: List[SseEvent] = []
-		if chunk.Len() == 0 {
+		let events: List[SseEvent] = List[SseEvent].WithCapacity(4)
+		let rawChunk = chunk.Bytes()
+		let chunkLen = rawChunk.Len()
+		if chunkLen == 0 {
 			return events
 		}
-		var startIdx = 0
+		var pos = 0
 		if !self.started {
 			self.started = true
-			if chunk.Len() >= 3 && chunk.ByteAt(0) == 0xEF && chunk.ByteAt(1) == 0xBB && chunk.ByteAt(2) == 0xBF {
-				startIdx = 3
+			if chunkLen >= 3 && rawChunk[0] == 0xEFu8 && rawChunk[1] == 0xBBu8 && rawChunk[2] == 0xBFu8 {
+				pos = 3
 			}
 		}
-		let data = if startIdx > 0 {
-			chunk.Slice(startIdx, chunk.Len())
-		} else {
-			chunk
-		}
-		if data.Len() == 0 {
+		if pos >= chunkLen {
 			return events
 		}
 
-		var pos = 0
 		if self.skipLeadingLf {
 			self.skipLeadingLf = false
-			if data.ByteAt(0) == b'\n' {
-				pos = 1
+			if rawChunk[pos] == b'\n' {
+				pos += 1
 			}
 		}
 
 		var segStart = pos
-		for pos < data.Len() {
-			let b = data.ByteAt(pos)
+		for pos < chunkLen {
+			let b = rawChunk[pos]
 			if b == b'\n' || b == b'\r' {
-				let linePart = data.Slice(segStart, pos)
+				let linePart = if pos == segStart {
+					""
+				} else {
+					chunk.Slice(segStart, pos)
+				}
 				let fullLine = if self.pending.Len() > 0 {
 					let joined = self.pending + linePart
 					self.pending = ""
@@ -204,8 +237,8 @@ def SseParser {
 				}
 				self.ProcessLine(fullLine, events)
 				if b == b'\r' {
-					if pos + 1 < data.Len() {
-						if data.ByteAt(pos + 1) == b'\n' {
+					if pos + 1 < chunkLen {
+						if rawChunk[pos + 1] == b'\n' {
 							pos += 2
 						} else {
 							pos += 1
@@ -223,8 +256,12 @@ def SseParser {
 			}
 		}
 
-		if segStart < data.Len() {
-			self.pending = self.pending + data.Slice(segStart, data.Len())
+		if segStart < chunkLen {
+			if self.pending.Len() == 0 {
+				self.pending = chunk.Slice(segStart, chunkLen)
+			} else {
+				self.pending = self.pending + chunk.Slice(segStart, chunkLen)
+			}
 		}
 		events
 	}
@@ -246,13 +283,15 @@ def SseParser {
 }
 
 fun ParseNonNegAsciiInt(s: String) -> ?I64 {
-	if s.Len() == 0 {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	if n == 0 {
 		return .None
 	}
 	var acc: I64 = 0
 	var i = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	for i < n {
+		let b = raw[i]
 		if b < b'0' || b > b'9' {
 			return .None
 		}

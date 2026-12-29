@@ -4,16 +4,28 @@ import std.strings
 
 // --- JSON Serialization ---
 
+fun TrimAsciiWsFast(s: String) -> String {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	if n == 0 {
+		return s
+	}
+	let first = raw[0]
+	let last = raw[n - 1]
+	if first != b' ' && first != b'\t' && first != b'\n' && first != b'\r' && last != b' ' &&
+			last != b'\t' && last != b'\n' && last != b'\r' {
+		return s
+	}
+	s.Trim()
+}
+
 fun WriteToolCall(sb: StringBuilder, tc: ToolCall) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "id")
+	sb.Append(#"{"id":"#)
 	AppendJsonString(sb, tc.id)
-	AppendJsonKey(sb, var needComma, "type")
+	sb.Append(#","type":"#)
 	let kind = if tc.kind == "" { "function" } else { tc.kind }
 	AppendJsonString(sb, kind)
-	AppendJsonKey(sb, var needComma, "function")
-	sb.Append(#"{"name":"#)
+	sb.Append(#","function":{"name":"#)
 	AppendJsonString(sb, tc.function.name)
 	sb.Append(#","arguments":"#)
 	AppendJsonString(sb, tc.function.arguments)
@@ -21,27 +33,24 @@ fun WriteToolCall(sb: StringBuilder, tc: ToolCall) {
 }
 
 fun WriteChatMessage(sb: StringBuilder, msg: ChatMessage) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "role")
+	sb.Append(#"{"role":"#)
 	AppendJsonString(sb, msg.role)
-	AppendJsonKey(sb, var needComma, "content")
+	sb.Append(#","content":"#)
 	if msg.role == "assistant" && msg.content == "" && msg.toolCalls.Len() > 0 {
 		sb.Append("null")
 	} else {
 		AppendJsonString(sb, msg.content)
 	}
 	if msg.name != "" {
-		AppendJsonKey(sb, var needComma, "name")
+		sb.Append(#","name":"#)
 		AppendJsonString(sb, msg.name)
 	}
 	if msg.toolCallId != "" {
-		AppendJsonKey(sb, var needComma, "tool_call_id")
+		sb.Append(#","tool_call_id":"#)
 		AppendJsonString(sb, msg.toolCallId)
 	}
 	if msg.toolCalls.Len() > 0 {
-		AppendJsonKey(sb, var needComma, "tool_calls")
-		sb.Append("[")
+		sb.Append(#","tool_calls":["#)
 		var i = 0
 		for i < msg.toolCalls.Len() {
 			if i > 0 {
@@ -50,28 +59,23 @@ fun WriteChatMessage(sb: StringBuilder, msg: ChatMessage) {
 			WriteToolCall(sb, msg.toolCalls[i])
 			i += 1
 		}
-		sb.Append("]")
+		sb.AppendByte(b']')
 	}
-	sb.Append("}")
+	sb.AppendByte(b'}')
 }
 
 fun WriteToolDef(sb: StringBuilder, td: ToolDef) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "type")
+	sb.Append(#"{"type":"#)
 	let kind = if td.kind == "" { "function" } else { td.kind }
 	AppendJsonString(sb, kind)
-	AppendJsonKey(sb, var needComma, "function")
-	sb.Append("{")
-	var fnComma = false
-	AppendJsonKey(sb, var fnComma, "name")
+	sb.Append(#","function":{"name":"#)
 	AppendJsonString(sb, td.function.name)
 	if td.function.description != "" {
-		AppendJsonKey(sb, var fnComma, "description")
+		sb.Append(#","description":"#)
 		AppendJsonString(sb, td.function.description)
 	}
-	let rawParams = td.function.parametersJson.Trim()
-	AppendJsonKey(sb, var fnComma, "parameters")
+	let rawParams = TrimAsciiWsFast(td.function.parametersJson)
+	sb.Append(#","parameters":"#)
 	if rawParams == "" {
 		sb.Append("{}")
 	} else {
@@ -81,43 +85,53 @@ fun WriteToolDef(sb: StringBuilder, td: ToolDef) {
 }
 
 fun WriteResponseFormat(sb: StringBuilder, fmt: ResponseFormat) {
-	sb.Append("{")
-	var needComma = false
-	AppendJsonKey(sb, var needComma, "type")
+	sb.Append(#"{"type":"#)
 	let kind = if fmt.kind == "" { "text" } else { fmt.kind }
 	AppendJsonString(sb, kind)
 	if kind == "json_schema" {
-		AppendJsonKey(sb, var needComma, "json_schema")
-		sb.Append("{")
-		var sComma = false
-		AppendJsonKey(sb, var sComma, "name")
+		sb.Append(#","json_schema":{"name":"#)
 		AppendJsonString(sb, fmt.schemaName)
-		AppendJsonKey(sb, var sComma, "strict")
+		sb.Append(#","strict":"#)
 		sb.AppendBool(fmt.strict)
-		AppendJsonKey(sb, var sComma, "schema")
-		let rawSchema = fmt.schemaJson.Trim()
+		sb.Append(#","schema":"#)
+		let rawSchema = TrimAsciiWsFast(fmt.schemaJson)
 		if rawSchema == "" {
 			sb.Append("{}")
 		} else {
 			sb.Append(rawSchema)
 		}
-		sb.Append("}")
+		sb.AppendByte(b'}')
 	}
-	sb.Append("}")
+	sb.AppendByte(b'}')
 }
 
 /// Serializes a `ChatRequest` into an OpenAI-compatible JSON payload.
 pub fun EncodeChatRequest(req: ChatRequest) -> String {
-	let sb = StringBuilder.New()
-	sb.Append("{")
-	var needComma = false
-
-	AppendJsonKey(sb, var needComma, "model")
+	var est: I64 = 64 + req.model.Len()
+	var mi = 0
+	for mi < req.messages.Len() {
+		let m = req.messages[mi]
+		est += 36 + m.role.Len() + m.content.Len() + m.name.Len() + m.toolCallId.Len()
+		var k = 0
+		for k < m.toolCalls.Len() {
+			let tc = m.toolCalls[k]
+			est += 56 + tc.id.Len() + tc.function.name.Len() + tc.function.arguments.Len()
+			k += 1
+		}
+		mi += 1
+	}
+	var ti = 0
+	for ti < req.tools.Len() {
+		let td = req.tools[ti]
+		est += 64 + td.function.name.Len() + td.function.description.Len() + td.function.parametersJson.Len()
+		ti += 1
+	}
+	let sb = StringBuilder.WithCapacity(est)
+	sb.Append(#"{"model":"#)
 	AppendJsonString(sb, req.model)
 
-	AppendJsonKey(sb, var needComma, "messages")
-	sb.Append("[")
-	var mi = 0
+	sb.Append(#","messages":["#)
+	mi = 0
 	for mi < req.messages.Len() {
 		if mi > 0 {
 			sb.AppendByte(b',')
@@ -125,23 +139,22 @@ pub fun EncodeChatRequest(req: ChatRequest) -> String {
 		WriteChatMessage(sb, req.messages[mi])
 		mi += 1
 	}
-	sb.Append("]")
+	sb.AppendByte(b']')
 
 	if let .Some(temp) = req.temperature {
-		AppendJsonKey(sb, var needComma, "temperature")
+		sb.Append(#","temperature":"#)
 		sb.AppendF64(temp)
 	}
 	if let .Some(topP) = req.topP {
-		AppendJsonKey(sb, var needComma, "top_p")
+		sb.Append(#","top_p":"#)
 		sb.AppendF64(topP)
 	}
 	if let .Some(maxTok) = req.maxTokens {
-		AppendJsonKey(sb, var needComma, "max_tokens")
+		sb.Append(#","max_tokens":"#)
 		sb.AppendI64(maxTok)
 	}
 	if req.stop.Len() > 0 {
-		AppendJsonKey(sb, var needComma, "stop")
-		sb.Append("[")
+		sb.Append(#","stop":["#)
 		var si = 0
 		for si < req.stop.Len() {
 			if si > 0 {
@@ -150,16 +163,14 @@ pub fun EncodeChatRequest(req: ChatRequest) -> String {
 			AppendJsonString(sb, req.stop[si])
 			si += 1
 		}
-		sb.Append("]")
+		sb.AppendByte(b']')
 	}
 	if req.stream {
-		AppendJsonKey(sb, var needComma, "stream")
-		sb.Append("true")
+		sb.Append(#","stream":true"#)
 	}
 	if req.tools.Len() > 0 {
-		AppendJsonKey(sb, var needComma, "tools")
-		sb.Append("[")
-		var ti = 0
+		sb.Append(#","tools":["#)
+		ti = 0
 		for ti < req.tools.Len() {
 			if ti > 0 {
 				sb.AppendByte(b',')
@@ -167,14 +178,14 @@ pub fun EncodeChatRequest(req: ChatRequest) -> String {
 			WriteToolDef(sb, req.tools[ti])
 			ti += 1
 		}
-		sb.Append("]")
+		sb.AppendByte(b']')
 	}
 	if let .Some(fmt) = req.responseFormat {
-		AppendJsonKey(sb, var needComma, "response_format")
+		sb.Append(#","response_format":"#)
 		WriteResponseFormat(sb, fmt)
 	}
 
-	sb.Append("}")
+	sb.AppendByte(b'}')
 	sb.Build()
 }
 
@@ -272,48 +283,443 @@ fun DecodeChatMessage(obj: JVal) -> ChatMessage {
 	}
 }
 
-/// Parses a `ChatResponse` from an OpenAI-compatible JSON string.
-pub fun DecodeChatResponse(raw: String) -> ChatResponse ! LlmError {
-	let rootPtr = match ParseJson(raw) {
-		.Ok(v) => v
-		.Err(e) => return .Err(LlmError.Parse("chat response: " + e))
+fun StreamDecodeUsage(var p: JParser) -> Usage ! String {
+	p.SkipWs()
+	if p.pos >= p.n || p.raw[p.pos] != b'{' {
+		try p.SkipValue()
+		return .Ok(Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 })
 	}
-	let root = *rootPtr
-	if let .None = root.AsObj() {
-		return .Err(LlmError.Parse("chat response: expected JSON object"))
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
 	}
+	p.depth += 1
+	p.pos += 1
+	var promptTokens: I64 = 0
+	var completionTokens: I64 = 0
+	var totalTokens: I64 = 0
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 })
+	}
+	for {
+		p.SkipWs()
+		let k = try p.ParseString()
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b':' {
+			return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
+		}
+		p.pos += 1
+		if k == "prompt_tokens" {
+			promptTokens = try p.ParseNumberI64OrSkip(0)
+		} else if k == "completion_tokens" {
+			completionTokens = try p.ParseNumberI64OrSkip(0)
+		} else if k == "total_tokens" {
+			totalTokens = try p.ParseNumberI64OrSkip(0)
+		} else {
+			try p.SkipValue()
+		}
+		p.SkipWs()
+		if p.pos >= p.n {
+			return .Err("json: unterminated object")
+		}
+		let sep = p.raw[p.pos]
+		if sep == b',' {
+			p.pos += 1
+		} else if sep == b'}' {
+			p.pos += 1
+			p.depth -= 1
+			return .Ok(Usage{
+				promptTokens: promptTokens
+				completionTokens: completionTokens
+				totalTokens: totalTokens
+			})
+		} else {
+			return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
+		}
+	}
+	.Err("json: unterminated object")
+}
 
-	let choices: List[ChatChoice] = []
-	if let .Some(chPtr) = root.Get("choices") {
-		if let .Some(chItems) = (*chPtr).AsArr() {
-			var i = 0
-			for i < chItems.Len() {
-				let cObj = *chItems[i]
-				let idx = JFieldI64(cObj, "index", i)
-				let finishReason = JFieldStr(cObj, "finish_reason", "")
-				let msg = match cObj.Get("message") {
-					.Some(mPtr) => DecodeChatMessage(*mPtr)
-					.None => ChatMessage.Assistant("")
+fun StreamDecodeToolCalls(var p: JParser) -> List[ToolCall] ! String {
+	p.SkipWs()
+	let out: List[ToolCall] = List[ToolCall].WithCapacity(1)
+	if p.pos >= p.n || p.raw[p.pos] != b'[' {
+		try p.SkipValue()
+		return .Ok(out)
+	}
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b']' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(out)
+	}
+	for {
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b'{' {
+			try p.SkipValue()
+		} else {
+			if p.depth >= MAX_JSON_DEPTH {
+				return .Err("json: maximum nesting depth exceeded")
+			}
+			p.depth += 1
+			p.pos += 1
+			var id = ""
+			var kind = "function"
+			var fnName = ""
+			var fnArgs = ""
+			p.SkipWs()
+			if p.pos < p.n && p.raw[p.pos] == b'}' {
+				p.pos += 1
+				p.depth -= 1
+			} else {
+				for {
+					p.SkipWs()
+					let k = try p.ParseString()
+					p.SkipWs()
+					if p.pos >= p.n || p.raw[p.pos] != b':' {
+						return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
+					}
+					p.pos += 1
+					if k == "id" {
+						id = try p.ParseStrField("")
+					} else if k == "type" {
+						kind = try p.ParseStrField("function")
+					} else if k == "function" {
+						p.SkipWs()
+						if p.pos >= p.n || p.raw[p.pos] != b'{' {
+							try p.SkipValue()
+						} else {
+							if p.depth >= MAX_JSON_DEPTH {
+								return .Err("json: maximum nesting depth exceeded")
+							}
+							p.depth += 1
+							p.pos += 1
+							p.SkipWs()
+							if p.pos < p.n && p.raw[p.pos] == b'}' {
+								p.pos += 1
+								p.depth -= 1
+							} else {
+								for {
+									p.SkipWs()
+									let fk = try p.ParseString()
+									p.SkipWs()
+									if p.pos >= p.n || p.raw[p.pos] != b':' {
+										return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
+									}
+									p.pos += 1
+									if fk == "name" {
+										fnName = try p.ParseStrField("")
+									} else if fk == "arguments" {
+										fnArgs = try p.ParseStrField("")
+									} else {
+										try p.SkipValue()
+									}
+									p.SkipWs()
+									if p.pos >= p.n {
+										return .Err("json: unterminated object")
+									}
+									let fsep = p.raw[p.pos]
+									if fsep == b',' {
+										p.pos += 1
+									} else if fsep == b'}' {
+										p.pos += 1
+										p.depth -= 1
+										break
+									} else {
+										return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
+									}
+								}
+							}
+						}
+					} else {
+						try p.SkipValue()
+					}
+					p.SkipWs()
+					if p.pos >= p.n {
+						return .Err("json: unterminated object")
+					}
+					let sep = p.raw[p.pos]
+					if sep == b',' {
+						p.pos += 1
+					} else if sep == b'}' {
+						p.pos += 1
+						p.depth -= 1
+						break
+					} else {
+						return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
+					}
 				}
-				choices.Push(ChatChoice{ index: idx; message: msg; finishReason: finishReason })
-				i += 1
+			}
+			out.Push(ToolCall{
+				id: id
+				kind: kind
+				function: ToolCallFunction{ name: fnName; arguments: fnArgs }
+			})
+		}
+		p.SkipWs()
+		if p.pos >= p.n {
+			return .Err("json: unterminated array")
+		}
+		let asep = p.raw[p.pos]
+		if asep == b',' {
+			p.pos += 1
+		} else if asep == b']' {
+			p.pos += 1
+			p.depth -= 1
+			return .Ok(out)
+		} else {
+			return .Err("json: expected ',' or ']' in array at byte " + p.pos.ToString())
+		}
+	}
+	.Err("json: unterminated array")
+}
+
+fun StreamDecodeChatMessage(var p: JParser) -> ChatMessage ! String {
+	p.SkipWs()
+	if p.pos >= p.n || p.raw[p.pos] != b'{' {
+		try p.SkipValue()
+		return .Ok(ChatMessage.Assistant(""))
+	}
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	var role = ""
+	var content = ""
+	var name = ""
+	var toolCallId = ""
+	var toolCalls: List[ToolCall] = []
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(ChatMessage{
+			role: ""
+			content: ""
+			name: ""
+			toolCalls: toolCalls
+			toolCallId: ""
+		})
+	}
+	for {
+		p.SkipWs()
+		let k = try p.ParseString()
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b':' {
+			return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
+		}
+		p.pos += 1
+		if k == "role" {
+			role = try p.ParseStrField("")
+		} else if k == "content" {
+			content = try p.ParseStrField("")
+		} else if k == "name" {
+			name = try p.ParseStrField("")
+		} else if k == "tool_call_id" {
+			toolCallId = try p.ParseStrField("")
+		} else if k == "tool_calls" {
+			toolCalls = try StreamDecodeToolCalls(var p)
+		} else {
+			try p.SkipValue()
+		}
+		p.SkipWs()
+		if p.pos >= p.n {
+			return .Err("json: unterminated object")
+		}
+		let sep = p.raw[p.pos]
+		if sep == b',' {
+			p.pos += 1
+		} else if sep == b'}' {
+			p.pos += 1
+			p.depth -= 1
+			return .Ok(ChatMessage{
+				role: role
+				content: content
+				name: name
+				toolCalls: toolCalls
+				toolCallId: toolCallId
+			})
+		} else {
+			return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
+		}
+	}
+	.Err("json: unterminated object")
+}
+
+fun StreamDecodeChatResponseInner(raw: String) -> ChatResponse ! String {
+	var p = JParser.New(raw)
+	p.SkipWs()
+	if p.pos >= p.n {
+		return .Err("json: unexpected end of input")
+	}
+	if p.raw[p.pos] != b'{' {
+		// Validate the non-object value so syntax errors report accurately, then reject non-object.
+		try p.SkipValue()
+		p.SkipWs()
+		if p.pos != p.n {
+			return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
+		}
+		return .Err("expected JSON object")
+	}
+	p.depth = 1
+	p.pos += 1
+	var id = ""
+	var object = ""
+	var created: I64 = 0
+	var model = ""
+	let choices: List[ChatChoice] = List[ChatChoice].WithCapacity(1)
+	var usage = Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth = 0
+	} else {
+		for {
+			p.SkipWs()
+			let k = try p.ParseString()
+			p.SkipWs()
+			if p.pos >= p.n || p.raw[p.pos] != b':' {
+				return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
+			}
+			p.pos += 1
+			if k == "id" {
+				id = try p.ParseStrField("")
+			} else if k == "object" {
+				object = try p.ParseStrField("")
+			} else if k == "created" {
+				created = try p.ParseNumberI64OrSkip(0)
+			} else if k == "model" {
+				model = try p.ParseStrField("")
+			} else if k == "usage" {
+				usage = try StreamDecodeUsage(var p)
+			} else if k == "choices" {
+				p.SkipWs()
+				if p.pos >= p.n || p.raw[p.pos] != b'[' {
+					try p.SkipValue()
+				} else {
+					p.depth += 1
+					p.pos += 1
+					p.SkipWs()
+					if p.pos < p.n && p.raw[p.pos] == b']' {
+						p.pos += 1
+						p.depth -= 1
+					} else {
+						var ci = 0
+						for {
+							p.SkipWs()
+							if p.pos >= p.n || p.raw[p.pos] != b'{' {
+								try p.SkipValue()
+							} else {
+								p.depth += 1
+								p.pos += 1
+								var idx = ci
+								var finishReason = ""
+								var msg = ChatMessage.Assistant("")
+								p.SkipWs()
+								if p.pos < p.n && p.raw[p.pos] == b'}' {
+									p.pos += 1
+									p.depth -= 1
+								} else {
+									for {
+										p.SkipWs()
+										let ck = try p.ParseString()
+										p.SkipWs()
+										if p.pos >= p.n || p.raw[p.pos] != b':' {
+											return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
+										}
+										p.pos += 1
+										if ck == "index" {
+											idx = try p.ParseNumberI64OrSkip(ci)
+										} else if ck == "finish_reason" {
+											finishReason = try p.ParseStrField("")
+										} else if ck == "message" {
+											msg = try StreamDecodeChatMessage(var p)
+										} else {
+											try p.SkipValue()
+										}
+										p.SkipWs()
+										if p.pos >= p.n {
+											return .Err("json: unterminated object")
+										}
+										let csep = p.raw[p.pos]
+										if csep == b',' {
+											p.pos += 1
+										} else if csep == b'}' {
+											p.pos += 1
+											p.depth -= 1
+											break
+										} else {
+											return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
+										}
+									}
+								}
+								choices.Push(ChatChoice{ index: idx; message: msg; finishReason: finishReason })
+							}
+							ci += 1
+							p.SkipWs()
+							if p.pos >= p.n {
+								return .Err("json: unterminated array")
+							}
+							let asep = p.raw[p.pos]
+							if asep == b',' {
+								p.pos += 1
+							} else if asep == b']' {
+								p.pos += 1
+								p.depth -= 1
+								break
+							} else {
+								return .Err("json: expected ',' or ']' in array at byte " + p.pos.ToString())
+							}
+						}
+					}
+				}
+			} else {
+				try p.SkipValue()
+			}
+			p.SkipWs()
+			if p.pos >= p.n {
+				return .Err("json: unterminated object")
+			}
+			let sep = p.raw[p.pos]
+			if sep == b',' {
+				p.pos += 1
+			} else if sep == b'}' {
+				p.pos += 1
+				p.depth = 0
+				break
+			} else {
+				return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
 			}
 		}
 	}
-
-	let usage = match root.Get("usage") {
-		.Some(uPtr) => DecodeUsage(*uPtr)
-		.None => Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+	p.SkipWs()
+	if p.pos != p.n {
+		return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
 	}
-
 	.Ok(ChatResponse{
-		id: JFieldStr(root, "id", "")
-		object: JFieldStr(root, "object", "")
-		created: JFieldI64(root, "created", 0)
-		model: JFieldStr(root, "model", "")
+		id: id
+		object: object
+		created: created
+		model: model
 		choices: choices
 		usage: usage
 	})
+}
+
+/// Parses a `ChatResponse` from an OpenAI-compatible JSON string.
+pub fun DecodeChatResponse(raw: String) -> ChatResponse ! LlmError {
+	match StreamDecodeChatResponseInner(raw) {
+		.Ok(resp) => .Ok(resp)
+		.Err(e) => .Err(LlmError.Parse("chat response: " + e))
+	}
 }
 
 /// Parses an `EmbeddingResponse` from an OpenAI-compatible JSON string.

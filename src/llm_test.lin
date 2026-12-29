@@ -529,3 +529,25 @@ fun TestSseStreamAccumulationContentReasoningAndToolCalls(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind, .Parse)
 	}
 }
+
+@Test
+fun TestStreamingDecodersSkipUnknownFieldsAndRejectMalformedEdges(t: ^testing.Test) {
+	// 1. Unknown nested objects/arrays/primitives skipped cleanly while validating strict JSON.
+	let noisyResp = #"{"id":"c1","object":"chat.completion","created":1710000010,"model":"m1","system_fingerprint":"fp_1","extra":{"arr":[1,true,false,null,{"k":"v"}]},"choices":[{"index":0,"logprobs":null,"message":{"role":"assistant","content":"hi \"there\"\nok","refusal":null,"extra_field":[1,2]},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}}}"#
+	let r = t.AssertOk(DecodeChatResponse(noisyResp))
+	t.Equal(r.id, "c1")
+	t.Equal(r.FirstContent(), #"hi "there"\#nok"#)
+	t.Equal(r.usage.totalTokens, 5)
+
+	// 2. Empty JSON object decodes safely with empty fields; trailing garbage & bad syntax rejected.
+	let emptyObj = t.AssertOk(DecodeChatResponse("{}"))
+	t.Equal(emptyObj.choices.Len(), 0)
+	t.Equal(t.AssertErr(DecodeChatResponse(#"{"id":"c1"} trailing"#)).kind, .Parse)
+	t.Equal(t.AssertErr(DecodeChatResponse(#"{"id":"c1","extra":[1,]}"#)).kind, .Parse)
+	t.Equal(t.AssertErr(DecodeChatResponse(#"{"created":01}"#)).kind, .Parse)
+
+	// 3. Streaming accumulator rejects malformed JSON inside SSE data and non-object chunk.
+	t.Equal(t.AssertErr(AccumulateStream("data: [1,2,3]\n\n")).kind, .Parse)
+	t.Equal(t.AssertErr(AccumulateStream(#"data: {"choices":[{"delta":{"content":"x"}}]} junk\#n\#n"#)).kind, .Parse)
+	t.Equal(t.AssertErr(ParseChatChunk("[]")).kind, .Parse)
+}
