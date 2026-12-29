@@ -582,6 +582,7 @@ def Client {
 			headers: hdrs
 			body: EncodeAnthropicRequest(req)
 			timeoutMs: self.config.timeoutMs
+			maxResponseBytes: self.config.maxResponseBytes
 		}
 	}
 
@@ -615,6 +616,7 @@ def Client {
 			headers: hdrs
 			body: EncodeGeminiRequest(req)
 			timeoutMs: self.config.timeoutMs
+			maxResponseBytes: self.config.maxResponseBytes
 		})
 	}
 }

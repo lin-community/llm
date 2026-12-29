@@ -384,3 +384,174 @@ fun TestNativeTlsConfigAndLargeWirePayload(t: ^testing.Test) {
 	t.Equal(wire.Contains("Content-Length: 40960\r\n"), true)
 	t.Equal(wire.Len() > 40960, true)
 }
+
+@Test
+fun TestResponseSizeCapsAndTruncationDetection(t: ^testing.Test) {
+	// 1. Chunked hex overflow and duplicate conflicting Content-Length rejected cleanly.
+	if let .Ok(_) = DecodeChunkedBody("ffffffffffffffff0\r\nabc\r\n0\r\n\r\n") {
+		t.Fail("chunked size hex overflow must fail")
+	}
+	if let .Ok(_) = ParseHttpResponseHead("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20") {
+		t.Fail("conflicting duplicate Content-Length must fail")
+	}
+	if let .Ok(_) = ParseHttpResponseHead("HTTP/1.1 999 Bogus\r\nContent-Length: 0") {
+		t.Fail("out-of-range HTTP status must fail")
+	}
+
+	// 2. Negative maxResponseBytes fails closed with InvalidConfig.
+	let badCfg = ClientConfig.Custom("http://127.0.0.1:1/v1", "").WithMaxResponseBytes(-1)
+	let badClient = Client.New(badCfg)
+	match badClient.ListModels() {
+		.Ok(_) => t.Fail("negative maxResponseBytes must fail")
+		.Err(e) => t.Equal(e.kind, .InvalidConfig)
+	}
+
+	// 3. Loopback raw TCP server exercising 6 cap & truncation scenarios.
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("Listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+
+	let srv = spawn {
+		// Case A: Content-Length exceeds maxResponseBytes (cap=64, body=120)
+		if let .Ok(c0) = listener.Accept() {
+			var c = c0
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let resp = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nConnection: close\r\n\r\n" +
+				"012345678901234567890123456789012345678901234567890123456789" +
+				"012345678901234567890123456789012345678901234567890123456789"
+			_ = c.Write(resp.Bytes())
+			c.Close()
+		}
+		// Case B: Chunked body exceeds maxResponseBytes (cap=64, body=80)
+		if let .Ok(c1) = listener.Accept() {
+			var c = c1
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+			_ = c.Write(head.Bytes())
+			_ = c.Write(FormatHttpChunk("0123456789012345678901234567890123456789").Bytes())
+			_ = c.Write(FormatHttpChunk("0123456789012345678901234567890123456789").Bytes())
+			_ = c.Write("0\r\n\r\n".Bytes())
+			c.Close()
+		}
+		// Case C: EOF-terminated body exceeds maxResponseBytes (cap=64, body=100)
+		if let .Ok(c2) = listener.Accept() {
+			var c = c2
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" +
+				"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" +
+				"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+			_ = c.Write(resp.Bytes())
+			c.Close()
+		}
+		// Case D: Truncated Content-Length body (claims 200, closes after 15 bytes)
+		if let .Ok(c3) = listener.Accept() {
+			var c = c3
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let resp = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"object\":\"list"
+			_ = c.Write(resp.Bytes())
+			c.Close()
+		}
+		// Case E: Truncated chunked SSE stream (EOF before 0\r\n\r\n and before [DONE])
+		if let .Ok(c4) = listener.Accept() {
+			var c = c4
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+			_ = c.Write(head.Bytes())
+			let partial = """
+				data: {"id":"trunc-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}
+
+
+				"""
+			_ = c.Write(FormatHttpChunk(partial).Bytes())
+			// Abrupt close WITHOUT terminating 0\r\n\r\n chunk!
+			c.Close()
+		}
+		// Case F: Truncated Content-Length SSE stream (claims 500 bytes, closes after first event)
+		if let .Ok(c5) = listener.Accept() {
+			var c = c5
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let partial = """
+				data: {"id":"trunc-2","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"part"},"finish_reason":null}]}
+
+
+				"""
+			let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\nConnection: close\r\n\r\n"
+			_ = c.Write(head.Bytes())
+			_ = c.Write(partial.Bytes())
+			c.Close()
+		}
+		// Case G: Oversized SSE stream exceeding maxResponseBytes cap
+		if let .Ok(c6) = listener.Accept() {
+			var c = c6
+			let reqBuf: List[U8] = []
+			_ = c.Read(reqBuf, 4096)
+			let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+			_ = c.Write(head.Bytes())
+			let bigEv = """
+				data: {"id":"big-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"0123456789012345678901234567890123456789"},"finish_reason":null}]}
+
+
+				"""
+			_ = c.Write(FormatHttpChunk(bigEv).Bytes())
+			_ = c.Write("0\r\n\r\n".Bytes())
+			c.Close()
+		}
+	}
+
+	let cappedClient = Client.New(ClientConfig.Custom("http://127.0.0.1:" + port.ToString() + "/v1", "")
+		.WithMaxResponseBytes(64)
+		.WithTimeoutMs(5000))
+	// A: Content-Length > cap
+	match cappedClient.ListModels() {
+		.Ok(_) => t.Fail("Case A: expected error on Content-Length > maxResponseBytes")
+		.Err(e) => t.Equal(e.kind, .Parse)
+	}
+	// B: Chunked > cap
+	match cappedClient.ListModels() {
+		.Ok(_) => t.Fail("Case B: expected error on chunked body > maxResponseBytes")
+		.Err(e) => t.Equal(e.kind, .Parse)
+	}
+	// C: EOF-terminated > cap
+	match cappedClient.ListModels() {
+		.Ok(_) => t.Fail("Case C: expected error on EOF body > maxResponseBytes")
+		.Err(e) => t.Equal(e.kind, .Parse)
+	}
+
+	let normalClient = Client.New(ClientConfig.Custom("http://127.0.0.1:" + port.ToString() + "/v1", "").WithTimeoutMs(5000))
+	// D: Truncated Content-Length MUST return Transport error (never silent truncated Ok)
+	match normalClient.ListModels() {
+		.Ok(_) => t.Fail("Case D: truncated Content-Length must fail")
+		.Err(e) => t.Equal(e.kind, .Transport)
+	}
+	// E: Truncated chunked SSE stream MUST return Transport error
+	match normalClient.ChatStream(ChatRequest.New("m", [ChatMessage.User("x")]), (_c: ChatChunk) => {}) {
+		.Ok(_) => t.Fail("Case E: truncated chunked SSE must fail")
+		.Err(e) => t.Equal(e.kind, .Transport)
+	}
+	// F: Truncated Content-Length SSE stream MUST return Transport error
+	match normalClient.ChatStream(ChatRequest.New("m", [ChatMessage.User("x")]), (_c: ChatChunk) => {}) {
+		.Ok(_) => t.Fail("Case F: truncated Content-Length SSE must fail")
+		.Err(e) => t.Equal(e.kind, .Transport)
+	}
+	// G: Oversized SSE stream MUST fail closed on maxResponseBytes
+	match cappedClient.ChatStream(ChatRequest.New("m", [ChatMessage.User("x")]), (_c: ChatChunk) => {}) {
+		.Ok(_) => t.Fail("Case G: oversized SSE must fail")
+		.Err(e) => t.Equal(e.kind, .Parse)
+	}
+
+	srv.Join()
+}

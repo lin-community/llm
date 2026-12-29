@@ -28,6 +28,9 @@ pub const GEMINI_BASE_URL: String = "https://generativelanguage.googleapis.com/v
 /// Default HTTP request timeout in milliseconds (60 seconds).
 pub const DEFAULT_TIMEOUT_MS: I64 = 60000
 
+/// Default maximum HTTP/HTTPS response body or stream size cap (`16 MiB`).
+pub const DEFAULT_MAX_RESPONSE_BYTES: I64 = 16777216
+
 // --- Configuration & Client ---
 
 fun SanitizeHeaderValue(v: String) -> String {
@@ -59,6 +62,7 @@ pub struct ClientConfig {
 	pub extraHeaders: Map[String, String]
 	pub timeoutMs: I64
 	pub rootCaPem: String = ""
+	pub maxResponseBytes: I64 = DEFAULT_MAX_RESPONSE_BYTES
 }
 
 def ClientConfig {
@@ -133,6 +137,14 @@ def ClientConfig {
 		next
 	}
 
+	/// Returns a copy with maximum response body / stream size cap (`maxBytes`) set.
+	pub fun WithMaxResponseBytes(self, maxBytes: I64) -> ClientConfig {
+		var next = self
+		next.extraHeaders = CloneHeaders(self.extraHeaders)
+		next.maxResponseBytes = maxBytes
+		next
+	}
+
 	/// Returns a copy with an additional HTTP header `key: value`.
 	pub fun WithHeader(self, key: String, value: String) -> ClientConfig {
 		var next = self
@@ -199,6 +211,7 @@ pub struct HttpRequestSpec {
 	pub headers: Map[String, String]
 	pub body: String
 	pub timeoutMs: I64
+	pub maxResponseBytes: I64 = DEFAULT_MAX_RESPONSE_BYTES
 }
 
 /// OpenAI-compatible HTTP LLM client.
@@ -270,6 +283,7 @@ def Client {
 			headers: self.config.BuildHeaders(accept, true)
 			body: req.ToJson()
 			timeoutMs: self.config.timeoutMs
+			maxResponseBytes: self.config.maxResponseBytes
 		}
 	}
 
@@ -281,6 +295,7 @@ def Client {
 			headers: self.config.BuildHeaders("application/json", true)
 			body: req.ToJson()
 			timeoutMs: self.config.timeoutMs
+			maxResponseBytes: self.config.maxResponseBytes
 		}
 	}
 
@@ -292,6 +307,7 @@ def Client {
 			headers: self.config.BuildHeaders("application/json", false)
 			body: ""
 			timeoutMs: self.config.timeoutMs
+			maxResponseBytes: self.config.maxResponseBytes
 		}
 	}
 }

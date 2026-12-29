@@ -13,6 +13,12 @@ fun ExecutePlainHttpSseEvents(
 	u: http.ParsedUrl,
 	onEvent: (SseEvent) -> Bool ! LlmError,
 ) -> Unit ! LlmError {
+	let maxBytes = try ResolveMaxResponseBytes(spec.maxResponseBytes)
+	let bufCap = if maxBytes > 9223372036854775807 - 4096 {
+		9223372036854775807
+	} else {
+		maxBytes + 4096
+	}
 	let addrs = match net.Resolve(u.host) {
 		.Ok(list) => list
 		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
@@ -39,17 +45,22 @@ fun ExecutePlainHttpSseEvents(
 	let resp = pair.0
 	let leftover = pair.1
 	if resp.status < 200 || resp.status >= 300 {
-		let errBody = try ReadHttpBodyComplete(var conn, resp, leftover)
+		let errBody = try ReadHttpBodyComplete(var conn, resp, leftover, maxBytes)
 		return .Err(ParseErrorResponse(resp.status, errBody))
 	}
 
 	var parser = SseParser.New()
+	var totalStreamBytes: I64 = 0
 	if IsChunkedTransfer(resp.headers) {
 		var dec = ChunkedDecoder.New()
 		let first = match dec.Feed(leftover) {
 			.Ok(s) => s
 			.Err(e) => return .Err(LlmError.Parse(e))
 		}
+		if first.Len() > maxBytes || dec.buf.Len() > bufCap {
+			return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
+		}
+		totalStreamBytes += first.Len()
 		if first.Len() > 0 {
 			let evs = parser.Feed(first)
 			var i = 0
@@ -66,12 +77,19 @@ fun ExecutePlainHttpSseEvents(
 				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
 			}
 			if rawChunk.Len() == 0 {
-				break
+				return .Err(LlmError.Transport("http stream: unexpected EOF in chunked SSE stream"))
+			}
+			if dec.buf.Len() > bufCap - rawChunk.Len() {
+				return .Err(LlmError.Parse("http stream: chunked buffer exceeds maxResponseBytes"))
 			}
 			let decoded = match dec.Feed(rawChunk) {
 				.Ok(s) => s
 				.Err(e) => return .Err(LlmError.Parse(e))
 			}
+			if decoded.Len() > maxBytes - totalStreamBytes {
+				return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
+			}
+			totalStreamBytes += decoded.Len()
 			if decoded.Len() > 0 {
 				let evs = parser.Feed(decoded)
 				var i = 0
@@ -84,9 +102,14 @@ fun ExecutePlainHttpSseEvents(
 			}
 		}
 	} else {
-		let hasCl: ?I64 = match GetHeaderCI(resp.headers, "Content-Length") {
-			.Some(s) => I64.Parse(s.Trim())
-			.None => .None
+		let hasCl = try ParseContentLengthStrict(resp.headers)
+		if let .Some(need) = hasCl {
+			if need > maxBytes {
+				return .Err(LlmError.Parse("http stream: Content-Length exceeds maxResponseBytes"))
+			}
+		}
+		if leftover.Len() > maxBytes {
+			return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
 		}
 		var readBytes = leftover.Len()
 		if leftover.Len() > 0 {
@@ -110,7 +133,15 @@ fun ExecutePlainHttpSseEvents(
 				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
 			}
 			if rawChunk.Len() == 0 {
+				if let .Some(need) = hasCl {
+					if readBytes < need {
+						return .Err(LlmError.Transport("http stream: truncated SSE stream (unexpected EOF before Content-Length)"))
+					}
+				}
 				break
+			}
+			if rawChunk.Len() > maxBytes - readBytes {
+				return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
 			}
 			readBytes += rawChunk.Len()
 			let evs = parser.Feed(rawChunk)
