@@ -1,139 +1,306 @@
-//! HTTPS transport backed by system `curl` invoked directly via `std.process.Command` (no shell).
+//! Native pure-Lin TLS 1.3 HTTPS/1.1 & incremental SSE streaming transport backed by `tls`
+//! (replaces external `curl` subprocesses; zero shell or temp-file staging).
 
-@file:When(BuildTarget.HAS_NET && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+@file:When(BuildTarget.HAS_NET)
 
-import std.fs
 import std.http
-import std.os
-import std.process
 import std.strings
 import std.time
+import tls
 
-fun ResolveTempDir() -> String {
-	if let .Some(v) = os.LookupEnv("TMPDIR") {
-		if v != "" {
-			return v
-		}
+fun BuildTlsClientConfig(host: String, timeoutMs: I64, rootCaPem: String) -> tls.TlsClientConfig ! LlmError {
+	var cfg = tls.TlsClientConfig.Default()
+	cfg.serverName = host
+	cfg.alpnProtocols = ["http/1.1"]
+	cfg.insecureSkipVerify = false
+	if timeoutMs > 0 {
+		cfg.readTimeoutMs = timeoutMs
+		cfg.writeTimeoutMs = timeoutMs
 	}
-	if let .Some(v) = os.LookupEnv("TEMP") {
-		if v != "" {
-			return v
+	if rootCaPem.Trim().Len() > 0 {
+		let certs = match tls.ParseX509PemBundle(rootCaPem) {
+			.Ok(cs) => cs
+			.Err(e) => return .Err(LlmError.InvalidConfig("tls rootCaPem invalid: " + e))
 		}
-	}
-	if let .Some(v) = os.LookupEnv("TMP") {
-		if v != "" {
-			return v
-		}
-	}
-	_ = fs.EnsureDir(".lin/tmp")
-	".lin/tmp"
-}
-
-fun StageCurlBody(body: String) -> String ! LlmError {
-	let dir = ResolveTempDir()
-	let sep = if dir.EndsWith("/") || dir.EndsWith("\\") {
-		""
+		cfg.rootCas = certs
 	} else {
-		"/"
+		cfg.rootCas = tls.LoadSystemRootCas()
 	}
-	let path = dir + sep + "lin_llm_body_" + time.NowNanos().ToString() + ".tmp"
-	if let .Err(e) = fs.WriteText(path, body) {
-		return .Err(LlmError.Transport("https: failed to stage request body: " + e.ToString()))
-	}
-	.Ok(path)
+	.Ok(cfg)
 }
 
-fun FindSubstr(s: String, needle: String) -> I64 {
-	let n = needle.Len()
-	if n == 0 {
-		return 0
+fun RecvTlsChunk(var stream: tls.TlsStream, max: I64) -> String ! String {
+	match stream.Read(max) {
+		.Ok(bs) => .Ok(String.FromBytes(bs.AsSlice()))
+		.Err(e) => .Err(e)
 	}
-	if n > s.Len() {
-		return -1
-	}
-	var i = 0
-	let limit = s.Len() - n
-	for i <= limit {
-		if s.Slice(i, i + n) == needle {
-			return i
-		}
-		i += 1
-	}
-	-1
 }
 
-fun UnwrapFinalHttpResponse(raw: String) -> String {
-	var start = 0
+fun ReadTlsHttpHead(var stream: tls.TlsStream) -> struct(http.Response, String) ! LlmError {
+	var raw = ""
 	for {
-		let rem = raw.Slice(start, raw.Len())
-		let sep = FindSubstr(rem, "\r\n\r\n")
-		if sep < 0 {
+		let sep = FindHeaderEnd(raw)
+		if sep >= 0 {
+			let headRaw = raw.Slice(0, sep)
+			let leftover = raw.Slice(sep + 4, raw.Len())
+			let resp = match ParseHttpResponseHead(headRaw) {
+				.Ok(r) => r
+				.Err(e) => return .Err(LlmError.Parse("https response header: " + e))
+			}
+			return .Ok(.(resp, leftover))
+		}
+		let chunk = match RecvTlsChunk(var stream, 4096) {
+			.Ok(c) => c
+			.Err(e) => return .Err(LlmError.Transport("https recv failed: " + e))
+		}
+		if chunk.Len() == 0 {
+			return .Err(LlmError.Parse("https: connection closed before response headers completed"))
+		}
+		raw = raw + chunk
+		if raw.Len() > 65536 {
+			return .Err(LlmError.Parse("https: response headers exceed 64 KiB"))
+		}
+	}
+	.Err(LlmError.Parse("https: failed to read response headers"))
+}
+
+fun ReadTlsHttpBodyComplete(var stream: tls.TlsStream, resp: http.Response, leftover: String) -> String ! LlmError {
+	if IsChunkedTransfer(resp.headers) {
+		var dec = ChunkedDecoder.New()
+		let body = StringBuilder.New()
+		let first = match dec.Feed(leftover) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LlmError.Parse(e))
+		}
+		body.Append(first)
+		for !dec.done {
+			let chunk = match RecvTlsChunk(var stream, 8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("https recv failed: " + e))
+			}
+			if chunk.Len() == 0 {
+				return .Err(LlmError.Parse("https: unexpected EOF in chunked body"))
+			}
+			let piece = match dec.Feed(chunk) {
+				.Ok(s) => s
+				.Err(e) => return .Err(LlmError.Parse(e))
+			}
+			body.Append(piece)
+		}
+		return .Ok(body.Build())
+	}
+
+	if let .Some(clStr) = GetHeaderCI(resp.headers, "Content-Length") {
+		let need = match I64.Parse(clStr.Trim()) {
+			.Some(n) => if n < 0 { 0 } else { n }
+			.None => 0
+		}
+		let body = StringBuilder.New()
+		body.Append(leftover)
+		for body.Len() < need {
+			let chunk = match RecvTlsChunk(var stream, 8192) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("https recv failed: " + e))
+			}
+			if chunk.Len() == 0 {
+				break
+			}
+			body.Append(chunk)
+		}
+		let built = body.Build()
+		if built.Len() > need {
+			return .Ok(built.Slice(0, need))
+		}
+		return .Ok(built)
+	}
+
+	let body = StringBuilder.New()
+	body.Append(leftover)
+	for {
+		let chunk = match RecvTlsChunk(var stream, 8192) {
+			.Ok(c) => c
+			.Err(_) => break
+		}
+		if chunk.Len() == 0 {
 			break
 		}
-		let after = start + sep + 4
-		if after + 5 <= raw.Len() && raw.Slice(after, after + 5) == "HTTP/" {
-			start = after
-			continue
-		}
-		break
+		body.Append(chunk)
 	}
-	raw.Slice(start, raw.Len())
+	.Ok(body.Build())
 }
 
-fun ExecuteHttpsCurl(spec: HttpRequestSpec) -> http.Response ! LlmError {
-	var bodyPath = ""
-	if spec.body != "" {
-		bodyPath = try StageCurlBody(spec.body)
+/// Executes an HTTPS/1.1 request over pure-Lin TLS 1.3 (`tls.TlsClient.Connect`).
+fun ExecuteHttpsTls(spec: HttpRequestSpec, u: http.ParsedUrl, rootCaPem: String) -> http.Response ! LlmError {
+	let tlsCfg = try BuildTlsClientConfig(u.host, spec.timeoutMs, rootCaPem)
+	var stream = match tls.TlsClient.Connect(u.host, u.port as I64, tlsCfg) {
+		.Ok(s) => s
+		.Err(e) => return .Err(LlmError.Transport("https connect failed: " + e))
 	}
 	defer {
-		if bodyPath != "" {
-			_ = fs.Remove(bodyPath)
-		}
+		stream.Close()
 	}
-
-	var cmd = process.Command.New("curl")
-	cmd.Arg("-sS")
-	cmd.Arg("-i")
-	cmd.Arg("-L")
-	cmd.Arg("--http1.1")
-	cmd.Arg("-X")
-	cmd.Arg(spec.method)
 	if spec.timeoutMs > 0 {
-		var secs = (spec.timeoutMs + 999) / 1000
-		if secs < 1 {
-			secs = 1
-		}
-		cmd.Arg("--max-time")
-		cmd.Arg(secs.ToString())
+		stream.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
+		stream.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
 	}
-	for k, v in spec.headers {
-		cmd.Arg("-H")
-		cmd.Arg(k + ": " + v)
+	let wire = FormatHttp11Wire(spec, u)
+	if let .Err(e) = stream.WriteString(wire) {
+		return .Err(LlmError.Transport("https send failed: " + e))
 	}
-	if bodyPath != "" {
-		cmd.Arg("--data-binary")
-		cmd.Arg("@" + bodyPath)
-	}
-	cmd.Arg("--")
-	cmd.Arg(spec.url)
+	let pair = try ReadTlsHttpHead(var stream)
+	var resp = pair.0
+	let body = try ReadTlsHttpBodyComplete(var stream, resp, pair.1)
+	resp.body = body
+	.Ok(resp)
+}
 
-	let out = match cmd.Output() {
-		.Ok(o) => o
-		.Err(e) => return .Err(LlmError.Transport("https: failed to execute curl: " + e.ToString()))
+/// Executes an HTTPS/1.1 streaming SSE request over pure-Lin TLS 1.3, invoking `onEvent` incrementally.
+fun ExecuteHttpsTlsSseEvents(
+	spec: HttpRequestSpec,
+	u: http.ParsedUrl,
+	rootCaPem: String,
+	onEvent: (SseEvent) -> Bool ! LlmError,
+) -> Unit ! LlmError {
+	let tlsCfg = try BuildTlsClientConfig(u.host, spec.timeoutMs, rootCaPem)
+	var stream = match tls.TlsClient.Connect(u.host, u.port as I64, tlsCfg) {
+		.Ok(s) => s
+		.Err(e) => return .Err(LlmError.Transport("https connect failed: " + e))
+	}
+	defer {
+		stream.Close()
+	}
+	if spec.timeoutMs > 0 {
+		stream.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
+		stream.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
+	}
+	let wire = FormatHttp11Wire(spec, u)
+	if let .Err(e) = stream.WriteString(wire) {
+		return .Err(LlmError.Transport("https send failed: " + e))
+	}
+	let pair = try ReadTlsHttpHead(var stream)
+	let resp = pair.0
+	let leftover = pair.1
+	if resp.status < 200 || resp.status >= 300 {
+		let errBody = try ReadTlsHttpBodyComplete(var stream, resp, leftover)
+		return .Err(ParseErrorResponse(resp.status, errBody))
 	}
 
-	if !out.IsSuccess() {
-		let detail = out.stderr.Trim()
-		let msg = if detail != "" {
-			"https: curl exited with status " + out.status.ToString() + ": " + detail
-		} else {
-			"https: curl exited with status " + out.status.ToString()
+	var parser = SseParser.New()
+	if IsChunkedTransfer(resp.headers) {
+		var dec = ChunkedDecoder.New()
+		let first = match dec.Feed(leftover) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LlmError.Parse(e))
 		}
-		return .Err(LlmError.Transport(msg))
+		if first.Len() > 0 {
+			let evs = parser.Feed(first)
+			var i = 0
+			for i < evs.Len() {
+				if try onEvent(evs[i]) {
+					return .Ok(.())
+				}
+				i += 1
+			}
+		}
+		for !dec.done {
+			let rawChunk = match RecvTlsChunk(var stream, 4096) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("https stream recv failed: " + e))
+			}
+			if rawChunk.Len() == 0 {
+				break
+			}
+			let decoded = match dec.Feed(rawChunk) {
+				.Ok(s) => s
+				.Err(e) => return .Err(LlmError.Parse(e))
+			}
+			if decoded.Len() > 0 {
+				let evs = parser.Feed(decoded)
+				var i = 0
+				for i < evs.Len() {
+					if try onEvent(evs[i]) {
+						return .Ok(.())
+					}
+					i += 1
+				}
+			}
+		}
+	} else {
+		let hasCl: ?I64 = match GetHeaderCI(resp.headers, "Content-Length") {
+			.Some(s) => I64.Parse(s.Trim())
+			.None => .None
+		}
+		var readBytes = leftover.Len()
+		if leftover.Len() > 0 {
+			let evs = parser.Feed(leftover)
+			var i = 0
+			for i < evs.Len() {
+				if try onEvent(evs[i]) {
+					return .Ok(.())
+				}
+				i += 1
+			}
+		}
+		for {
+			if let .Some(need) = hasCl {
+				if readBytes >= need {
+					break
+				}
+			}
+			let rawChunk = match RecvTlsChunk(var stream, 4096) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("https stream recv failed: " + e))
+			}
+			if rawChunk.Len() == 0 {
+				break
+			}
+			readBytes += rawChunk.Len()
+			let evs = parser.Feed(rawChunk)
+			var i = 0
+			for i < evs.Len() {
+				if try onEvent(evs[i]) {
+					return .Ok(.())
+				}
+				i += 1
+			}
+		}
 	}
-	let finalRaw = UnwrapFinalHttpResponse(out.stdout)
-	match http.ParseResponse(finalRaw) {
-		.Ok(resp) => .Ok(resp)
-		.Err(e) => .Err(LlmError.Parse("https: " + e.ToString()))
+
+	let tail = parser.Finish()
+	var ti = 0
+	for ti < tail.Len() {
+		if try onEvent(tail[ti]) {
+			return .Ok(.())
+		}
+		ti += 1
 	}
+	.Ok(.())
+}
+
+/// Streams OpenAI-compatible `ChatChunk` events over native pure-Lin TLS 1.3 HTTPS.
+fun ExecuteHttpsTlsStream(
+	spec: HttpRequestSpec,
+	u: http.ParsedUrl,
+	rootCaPem: String,
+	onChunk: (ChatChunk) -> Unit,
+) -> ChatResponse ! LlmError {
+	let accBox = box StreamAccumulator.New()
+	try ExecuteHttpsTlsSseEvents(spec, u, rootCaPem) { ev =>
+		let trimmed = ev.data.Trim()
+		if trimmed == "[DONE]" {
+			var a = *accBox
+			_ = try a.FeedSseEvent(ev)
+			*accBox = a
+			return .Ok(true)
+		}
+		if trimmed != "" {
+			let chunk = try ParseChatChunk(trimmed)
+			var a = *accBox
+			a.Push(chunk)
+			*accBox = a
+			onChunk(chunk)
+		}
+		.Ok(false)
+	}
+	.Ok((*accBox).Build())
 }

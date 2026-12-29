@@ -8,3 +8,4 @@ description_zh = "纯 Lin 实现的 OpenAI 兼容大语言模型 HTTP 客户端�
 license = "Apache-2.0"
 
 [dependencies]
+"lin-community/tls" = ">=0.5.0"

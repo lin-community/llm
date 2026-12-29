@@ -1,0 +1,620 @@
+//! Target-independent Anthropic Messages API and Google Gemini GenerateContent API
+//! request/response codecs, SSE event parsers, and HTTP request builders.
+
+import std.strings
+
+// ============================================================================
+// Anthropic Messages API (`POST /v1/messages`, `x-api-key`, `anthropic-version`)
+// ============================================================================
+
+fun SafeAddI64(a: I64, b: I64) -> I64 {
+	if a > 0 && b > 9223372036854775807 - a {
+		return 9223372036854775807
+	}
+	a + b
+}
+
+/// Encodes a `ChatRequest` into Anthropic Messages API JSON (`system` extracted to top-level, `max_tokens` defaulted to 1024).
+pub fun EncodeAnthropicRequest(req: ChatRequest) -> String {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("{")
+	var needComma = false
+	AppendJsonKey(sb, var needComma, "model")
+	AppendJsonString(sb, req.model)
+	let maxTok = match req.maxTokens {
+		.Some(n) => if n > 0 { n } else { 1024 }
+		.None => 1024
+	}
+	AppendJsonKey(sb, var needComma, "max_tokens")
+	sb.AppendI64(maxTok)
+
+	// Extract system prompt(s) to top-level `"system"` field per Anthropic Messages API.
+	let sysBuf = StringBuilder.New()
+	let nonSys: List[ChatMessage] = []
+	var i: I64 = 0
+	for i < req.messages.Len() {
+		let m = req.messages[i]
+		if m.role == "system" {
+			if sysBuf.Len() > 0 {
+				sysBuf.Append("\n")
+			}
+			sysBuf.Append(m.content)
+		} else {
+			nonSys.Push(m)
+		}
+		i += 1
+	}
+	let sysText = sysBuf.Build()
+	if sysText.Len() > 0 {
+		AppendJsonKey(sb, var needComma, "system")
+		AppendJsonString(sb, sysText)
+	}
+
+	AppendJsonKey(sb, var needComma, "messages")
+	sb.Append("[")
+	var mi: I64 = 0
+	for mi < nonSys.Len() {
+		if mi > 0 {
+			sb.AppendByte(b',')
+		}
+		let m = nonSys[mi]
+		let role = if m.role == "assistant" {
+			"assistant"
+		} else {
+			"user"
+		}
+		sb.Append(#"{"role":"#)
+		AppendJsonString(sb, role)
+		sb.Append(#","content":"#)
+		AppendJsonString(sb, m.content)
+		sb.Append("}")
+		mi += 1
+	}
+	sb.Append("]")
+
+	if let .Some(temp) = req.temperature {
+		AppendJsonKey(sb, var needComma, "temperature")
+		sb.Append(temp.ToString())
+	}
+	if let .Some(tp) = req.topP {
+		AppendJsonKey(sb, var needComma, "top_p")
+		sb.Append(tp.ToString())
+	}
+	if req.stop.Len() > 0 {
+		AppendJsonKey(sb, var needComma, "stop_sequences")
+		sb.Append("[")
+		var si: I64 = 0
+		for si < req.stop.Len() {
+			if si > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonString(sb, req.stop[si])
+			si += 1
+		}
+		sb.Append("]")
+	}
+	if req.stream {
+		AppendJsonKey(sb, var needComma, "stream")
+		sb.Append("true")
+	}
+	sb.Append("}")
+	sb.Build()
+}
+
+/// Decodes an Anthropic Messages API JSON response into a unified `ChatResponse`.
+pub fun DecodeAnthropicResponse(raw: String) -> ChatResponse ! LlmError {
+	let root = match ParseJson(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(LlmError.Parse("anthropic response: " + e))
+	}
+	let id = match (*root).Get("id") {
+		.Some(v) => (*v).AsStr() ?? ""
+		.None => ""
+	}
+	let model = match (*root).Get("model") {
+		.Some(v) => (*v).AsStr() ?? ""
+		.None => ""
+	}
+	let stopReason = match (*root).Get("stop_reason") {
+		.Some(v) => (*v).AsStr() ?? ""
+		.None => ""
+	}
+	let textSb = StringBuilder.New()
+	if let .Some(contentVal) = (*root).Get("content") {
+		if let .Some(blocks) = (*contentVal).AsArr() {
+			var bi: I64 = 0
+			for bi < blocks.Len() {
+				let blk = blocks[bi]
+				let btype = match (*blk).Get("type") {
+					.Some(tv) => (*tv).AsStr() ?? ""
+					.None => ""
+				}
+				if btype == "text" {
+					if let .Some(tx) = (*blk).Get("text") {
+						if let .Some(s) = (*tx).AsStr() {
+							textSb.Append(s)
+						}
+					}
+				}
+				bi += 1
+			}
+		}
+	}
+	var promptTok: I64 = 0
+	var compTok: I64 = 0
+	if let .Some(uVal) = (*root).Get("usage") {
+		if let .Some(iv) = (*uVal).Get("input_tokens") {
+			promptTok = (*iv).AsI64() ?? 0
+		}
+		if let .Some(ov) = (*uVal).Get("output_tokens") {
+			compTok = (*ov).AsI64() ?? 0
+		}
+	}
+	.Ok(ChatResponse{
+		id: id
+		object: "anthropic.message"
+		created: 0
+		model: model
+		choices: [
+			ChatChoice{
+				index: 0
+				message: ChatMessage.Assistant(textSb.Build())
+				finishReason: stopReason
+			},
+		]
+		usage: Usage{
+			promptTokens: promptTok
+			completionTokens: compTok
+			totalTokens: SafeAddI64(promptTok, compTok)
+		}
+	})
+}
+
+/// Parsed streaming event from Anthropic Messages SSE (`content_block_delta`, `message_start`, `message_delta`, `message_stop`).
+pub struct AnthropicStreamEvent {
+	pub eventType: String
+	pub id: String = ""
+	pub model: String = ""
+	pub deltaText: String = ""
+	pub stopReason: String = ""
+	pub inputTokens: I64 = 0
+	pub outputTokens: I64 = 0
+	pub isDone: Bool = false
+}
+
+/// Parses one Anthropic SSE event (`event: content_block_delta`, `message_start`, `message_delta`, `message_stop`).
+pub fun ParseAnthropicSseEvent(ev: SseEvent) -> AnthropicStreamEvent ! LlmError {
+	let trimmed = ev.data.Trim()
+	if trimmed == "" || ev.event == "ping" {
+		return .Ok(AnthropicStreamEvent{ eventType: if ev.event != "" { ev.event } else { "ping" } })
+	}
+	let root = match ParseJson(trimmed) {
+		.Ok(v) => v
+		.Err(e) => return .Err(LlmError.Parse("anthropic sse: " + e))
+	}
+	let etype = match (*root).Get("type") {
+		.Some(v) => (*v).AsStr() ?? ev.event
+		.None => ev.event
+	}
+	if etype == "message_stop" {
+		return .Ok(AnthropicStreamEvent{ eventType: etype; isDone: true })
+	}
+	if etype == "message_start" {
+		var id = ""
+		var model = ""
+		var inTok: I64 = 0
+		if let .Some(mVal) = (*root).Get("message") {
+			if let .Some(iv) = (*mVal).Get("id") {
+				id = (*iv).AsStr() ?? ""
+			}
+			if let .Some(mv) = (*mVal).Get("model") {
+				model = (*mv).AsStr() ?? ""
+			}
+			if let .Some(uv) = (*mVal).Get("usage") {
+				if let .Some(it) = (*uv).Get("input_tokens") {
+					inTok = (*it).AsI64() ?? 0
+				}
+			}
+		}
+		return .Ok(AnthropicStreamEvent{
+			eventType: etype
+			id: id
+			model: model
+			inputTokens: inTok
+		})
+	}
+	if etype == "content_block_delta" {
+		var deltaText = ""
+		if let .Some(dVal) = (*root).Get("delta") {
+			let dtype = match (*dVal).Get("type") {
+				.Some(v) => (*v).AsStr() ?? ""
+				.None => ""
+			}
+			if dtype == "text_delta" {
+				if let .Some(tv) = (*dVal).Get("text") {
+					deltaText = (*tv).AsStr() ?? ""
+				}
+			}
+		}
+		return .Ok(AnthropicStreamEvent{ eventType: etype; deltaText: deltaText })
+	}
+	if etype == "message_delta" {
+		var stopReason = ""
+		var outTok: I64 = 0
+		if let .Some(dVal) = (*root).Get("delta") {
+			if let .Some(sr) = (*dVal).Get("stop_reason") {
+				stopReason = (*sr).AsStr() ?? ""
+			}
+		}
+		if let .Some(uVal) = (*root).Get("usage") {
+			if let .Some(ot) = (*uVal).Get("output_tokens") {
+				outTok = (*ot).AsI64() ?? 0
+			}
+		}
+		return .Ok(AnthropicStreamEvent{ eventType: etype; stopReason: stopReason; outputTokens: outTok })
+	}
+	.Ok(AnthropicStreamEvent{ eventType: etype })
+}
+
+/// Accumulates a complete Anthropic Messages SSE body into a unified `ChatResponse`.
+pub fun AccumulateAnthropicStream(rawSse: String) -> ChatResponse ! LlmError {
+	var parser = SseParser.New()
+	let events = parser.Feed(rawSse)
+	let tail = parser.Finish()
+	var i: I64 = 0
+	for i < tail.Len() {
+		events.Push(tail[i])
+		i += 1
+	}
+	var id = ""
+	var model = ""
+	var stopReason = ""
+	var inTok: I64 = 0
+	var outTok: I64 = 0
+	let textSb = StringBuilder.New()
+	var ei: I64 = 0
+	for ei < events.Len() {
+		let parsed = try ParseAnthropicSseEvent(events[ei])
+		if parsed.id != "" {
+			id = parsed.id
+		}
+		if parsed.model != "" {
+			model = parsed.model
+		}
+		if parsed.deltaText != "" {
+			textSb.Append(parsed.deltaText)
+		}
+		if parsed.stopReason != "" {
+			stopReason = parsed.stopReason
+		}
+		if parsed.inputTokens > 0 {
+			inTok = parsed.inputTokens
+		}
+		if parsed.outputTokens > 0 {
+			outTok = parsed.outputTokens
+		}
+		if parsed.isDone {
+			break
+		}
+		ei += 1
+	}
+	.Ok(ChatResponse{
+		id: id
+		object: "anthropic.message"
+		created: 0
+		model: model
+		choices: [
+			ChatChoice{
+				index: 0
+				message: ChatMessage.Assistant(textSb.Build())
+				finishReason: stopReason
+			},
+		]
+		usage: Usage{
+			promptTokens: inTok
+			completionTokens: outTok
+			totalTokens: SafeAddI64(inTok, outTok)
+		}
+	})
+}
+
+// ============================================================================
+// Google Gemini GenerateContent API (`x-goog-api-key`, `?alt=sse`)
+// ============================================================================
+
+/// Validates a Gemini model identifier against URL path injection (`/`, `\`, `?`, `#`, `..`).
+pub fun ValidateGeminiModelName(model: String) -> Unit ! LlmError {
+	let m = model.Trim()
+	if m.Len() == 0 {
+		return .Err(LlmError.InvalidConfig("gemini: model must not be empty"))
+	}
+	if m.Contains("/") || m.Contains("\\") || m.Contains("?") || m.Contains("#") ||
+			m.Contains("..") || m.Contains(" ") {
+		return .Err(LlmError.InvalidConfig("gemini: invalid model identifier"))
+	}
+	.Ok(.())
+}
+
+/// Encodes a `ChatRequest` into Google Gemini `generateContent` JSON.
+pub fun EncodeGeminiRequest(req: ChatRequest) -> String {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("{")
+	var needComma = false
+
+	let sysBuf = StringBuilder.New()
+	let turns: List[ChatMessage] = []
+	var i: I64 = 0
+	for i < req.messages.Len() {
+		let m = req.messages[i]
+		if m.role == "system" {
+			if sysBuf.Len() > 0 {
+				sysBuf.Append("\n")
+			}
+			sysBuf.Append(m.content)
+		} else {
+			turns.Push(m)
+		}
+		i += 1
+	}
+	let sysText = sysBuf.Build()
+	if sysText.Len() > 0 {
+		AppendJsonKey(sb, var needComma, "systemInstruction")
+		sb.Append(#"{"parts":[{"text":"#)
+		AppendJsonString(sb, sysText)
+		sb.Append("}]}")
+	}
+
+	AppendJsonKey(sb, var needComma, "contents")
+	sb.Append("[")
+	var ti: I64 = 0
+	for ti < turns.Len() {
+		if ti > 0 {
+			sb.AppendByte(b',')
+		}
+		let m = turns[ti]
+		let role = if m.role == "assistant" || m.role == "model" {
+			"model"
+		} else {
+			"user"
+		}
+		sb.Append(#"{"role":"#)
+		AppendJsonString(sb, role)
+		sb.Append(#","parts":[{"text":"#)
+		AppendJsonString(sb, m.content)
+		sb.Append("}]}")
+		ti += 1
+	}
+	sb.Append("]")
+
+	let hasGenCfg = (match req.temperature {
+		.Some(_) => true
+		.None => false
+	}) ||
+		(match req.topP {
+		.Some(_) => true
+		.None => false
+	}) ||
+		(match req.maxTokens {
+		.Some(_) => true
+		.None => false
+	}) ||
+		req.stop.Len() > 0
+	if hasGenCfg {
+		AppendJsonKey(sb, var needComma, "generationConfig")
+		sb.Append("{")
+		var gcComma = false
+		if let .Some(temp) = req.temperature {
+			AppendJsonKey(sb, var gcComma, "temperature")
+			sb.Append(temp.ToString())
+		}
+		if let .Some(tp) = req.topP {
+			AppendJsonKey(sb, var gcComma, "topP")
+			sb.Append(tp.ToString())
+		}
+		if let .Some(mt) = req.maxTokens {
+			AppendJsonKey(sb, var gcComma, "maxOutputTokens")
+			sb.AppendI64(mt)
+		}
+		if req.stop.Len() > 0 {
+			AppendJsonKey(sb, var gcComma, "stopSequences")
+			sb.Append("[")
+			var si: I64 = 0
+			for si < req.stop.Len() {
+				if si > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendJsonString(sb, req.stop[si])
+				si += 1
+			}
+			sb.Append("]")
+		}
+		sb.Append("}")
+	}
+	sb.Append("}")
+	sb.Build()
+}
+
+/// Decodes a Google Gemini `generateContent` JSON response (or single SSE chunk) into a unified `ChatResponse`.
+pub fun DecodeGeminiResponse(raw: String, model: String) -> ChatResponse ! LlmError {
+	let root = match ParseJson(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(LlmError.Parse("gemini response: " + e))
+	}
+	let textSb = StringBuilder.New()
+	var finishReason = ""
+	if let .Some(candsVal) = (*root).Get("candidates") {
+		if let .Some(cands) = (*candsVal).AsArr() {
+			if cands.Len() > 0 {
+				let c0 = cands[0]
+				if let .Some(fr) = (*c0).Get("finishReason") {
+					finishReason = (*fr).AsStr() ?? ""
+				}
+				if let .Some(contentVal) = (*c0).Get("content") {
+					if let .Some(partsVal) = (*contentVal).Get("parts") {
+						if let .Some(parts) = (*partsVal).AsArr() {
+							var pi: I64 = 0
+							for pi < parts.Len() {
+								if let .Some(tv) = (*parts[pi]).Get("text") {
+									if let .Some(s) = (*tv).AsStr() {
+										textSb.Append(s)
+									}
+								}
+								pi += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	var promptTok: I64 = 0
+	var compTok: I64 = 0
+	var totalTok: I64 = 0
+	if let .Some(uVal) = (*root).Get("usageMetadata") {
+		if let .Some(pt) = (*uVal).Get("promptTokenCount") {
+			promptTok = (*pt).AsI64() ?? 0
+		}
+		if let .Some(ct) = (*uVal).Get("candidatesTokenCount") {
+			compTok = (*ct).AsI64() ?? 0
+		}
+		if let .Some(tt) = (*uVal).Get("totalTokenCount") {
+			totalTok = (*tt).AsI64() ?? 0
+		}
+	}
+	if totalTok == 0 {
+		totalTok = SafeAddI64(promptTok, compTok)
+	}
+	let respModel = match (*root).Get("modelVersion") {
+		.Some(v) => (*v).AsStr() ?? model
+		.None => model
+	}
+	.Ok(ChatResponse{
+		id: ""
+		object: "gemini.generateContent"
+		created: 0
+		model: respModel
+		choices: [
+			ChatChoice{
+				index: 0
+				message: ChatMessage.Assistant(textSb.Build())
+				finishReason: finishReason
+			},
+		]
+		usage: Usage{
+			promptTokens: promptTok
+			completionTokens: compTok
+			totalTokens: totalTok
+		}
+	})
+}
+
+/// Accumulates a complete Gemini `streamGenerateContent?alt=sse` body into a unified `ChatResponse`.
+pub fun AccumulateGeminiStream(rawSse: String, model: String) -> ChatResponse ! LlmError {
+	var parser = SseParser.New()
+	let events = parser.Feed(rawSse)
+	let tail = parser.Finish()
+	var i: I64 = 0
+	for i < tail.Len() {
+		events.Push(tail[i])
+		i += 1
+	}
+	let textSb = StringBuilder.New()
+	var finishReason = ""
+	var respModel = model
+	var usage = Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+	var ei: I64 = 0
+	for ei < events.Len() {
+		let data = events[ei].data.Trim()
+		if data != "" && data != "[DONE]" {
+			let chunk = try DecodeGeminiResponse(data, model)
+			textSb.Append(chunk.FirstContent())
+			if chunk.choices.Len() > 0 && chunk.choices[0].finishReason != "" {
+				finishReason = chunk.choices[0].finishReason
+			}
+			if chunk.model != "" {
+				respModel = chunk.model
+			}
+			if chunk.usage.totalTokens > 0 {
+				usage = chunk.usage
+			}
+		}
+		ei += 1
+	}
+	.Ok(ChatResponse{
+		id: ""
+		object: "gemini.generateContent"
+		created: 0
+		model: respModel
+		choices: [
+			ChatChoice{
+				index: 0
+				message: ChatMessage.Assistant(textSb.Build())
+				finishReason: finishReason
+			},
+		]
+		usage: usage
+	})
+}
+
+def Client {
+	/// Builds an Anthropic Messages API `HttpRequestSpec` (`POST /messages`, `x-api-key`, `anthropic-version`).
+	pub fun BuildAnthropicHttpRequest(self, req: ChatRequest) -> HttpRequestSpec {
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/json")
+		hdrs.Set("Accept", if req.stream {
+			"text/event-stream"
+		} else {
+			"application/json"
+		})
+		if self.config.apiKey != "" {
+			hdrs.Set("x-api-key", SanitizeHeaderValue(self.config.apiKey))
+		}
+		hdrs.Set("anthropic-version", ANTHROPIC_API_VERSION)
+		for k, v in self.config.extraHeaders {
+			let ck = SanitizeHeaderValue(k)
+			if ck != "" {
+				hdrs.Set(ck, SanitizeHeaderValue(v))
+			}
+		}
+		HttpRequestSpec{
+			method: "POST"
+			url: self.config.EndpointUrl("/messages")
+			headers: hdrs
+			body: EncodeAnthropicRequest(req)
+			timeoutMs: self.config.timeoutMs
+		}
+	}
+
+	/// Builds a Google Gemini `generateContent` / `streamGenerateContent?alt=sse` `HttpRequestSpec` (`x-goog-api-key`).
+	pub fun BuildGeminiHttpRequest(self, req: ChatRequest) -> HttpRequestSpec ! LlmError {
+		try ValidateGeminiModelName(req.model)
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/json")
+		hdrs.Set("Accept", if req.stream {
+			"text/event-stream"
+		} else {
+			"application/json"
+		})
+		if self.config.apiKey != "" {
+			hdrs.Set("x-goog-api-key", SanitizeHeaderValue(self.config.apiKey))
+		}
+		for k, v in self.config.extraHeaders {
+			let ck = SanitizeHeaderValue(k)
+			if ck != "" {
+				hdrs.Set(ck, SanitizeHeaderValue(v))
+			}
+		}
+		let suffix = if req.stream {
+			"/models/" + req.model.Trim() + ":streamGenerateContent?alt=sse"
+		} else {
+			"/models/" + req.model.Trim() + ":generateContent"
+		}
+		.Ok(HttpRequestSpec{
+			method: "POST"
+			url: self.config.EndpointUrl(suffix)
+			headers: hdrs
+			body: EncodeGeminiRequest(req)
+			timeoutMs: self.config.timeoutMs
+		})
+	}
+}

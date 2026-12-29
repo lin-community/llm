@@ -16,6 +16,15 @@ pub const DEEPSEEK_BASE_URL: String = "https://api.deepseek.com/v1"
 /// Default local Ollama OpenAI-compatible base URL.
 pub const OLLAMA_BASE_URL: String = "http://127.0.0.1:11434/v1"
 
+/// Default Anthropic Messages API v1 base URL.
+pub const ANTHROPIC_BASE_URL: String = "https://api.anthropic.com/v1"
+
+/// Default Anthropic API version header (`anthropic-version`).
+pub const ANTHROPIC_API_VERSION: String = "2023-06-01"
+
+/// Default Google Gemini Generative Language API base URL.
+pub const GEMINI_BASE_URL: String = "https://generativelanguage.googleapis.com/v1beta"
+
 /// Default HTTP request timeout in milliseconds (60 seconds).
 pub const DEFAULT_TIMEOUT_MS: I64 = 60000
 
@@ -49,6 +58,7 @@ pub struct ClientConfig {
 	pub organization: String
 	pub extraHeaders: Map[String, String]
 	pub timeoutMs: I64
+	pub rootCaPem: String = ""
 }
 
 def ClientConfig {
@@ -87,6 +97,24 @@ def ClientConfig {
 	/// Creates a configuration targeting any custom OpenAI-compatible endpoint.
 	pub fun Custom(baseUrl: String, apiKey: String) -> ClientConfig {
 		ClientConfig.New(baseUrl, apiKey)
+	}
+
+	/// Creates a configuration targeting the Anthropic Messages API (`https://api.anthropic.com/v1`).
+	pub fun Anthropic(apiKey: String) -> ClientConfig {
+		ClientConfig.New(ANTHROPIC_BASE_URL, apiKey)
+	}
+
+	/// Creates a configuration targeting the Google Gemini API (`https://generativelanguage.googleapis.com/v1beta`).
+	pub fun Gemini(apiKey: String) -> ClientConfig {
+		ClientConfig.New(GEMINI_BASE_URL, apiKey)
+	}
+
+	/// Returns a copy with a custom PEM-encoded TLS root CA bundle for native HTTPS verification.
+	pub fun WithRootCaPem(self, pem: String) -> ClientConfig {
+		var next = self
+		next.extraHeaders = CloneHeaders(self.extraHeaders)
+		next.rootCaPem = pem
+		next
 	}
 
 	/// Returns a copy with `organization` set (`OpenAI-Organization` header).
@@ -202,6 +230,16 @@ def Client {
 	/// Creates a client configured for a custom OpenAI-compatible endpoint.
 	pub fun Custom(baseUrl: String, apiKey: String) -> Client {
 		Client.New(ClientConfig.Custom(baseUrl, apiKey))
+	}
+
+	/// Creates a client configured for the Anthropic Messages API.
+	pub fun Anthropic(apiKey: String) -> Client {
+		Client.New(ClientConfig.Anthropic(apiKey))
+	}
+
+	/// Creates a client configured for the Google Gemini API.
+	pub fun Gemini(apiKey: String) -> Client {
+		Client.New(ClientConfig.Gemini(apiKey))
 	}
 
 	/// Returns the normalized `/chat/completions` endpoint URL.

@@ -1,8 +1,8 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
-import std.fs
 import std.http
 import std.net
+import std.strings
 import std.testing
 
 @Test
@@ -340,8 +340,8 @@ fun TestLoopbackChatStreamErrorAndToolCalls(t: ^testing.Test) {
 }
 
 @Test
-fun TestStageCurlBodyLargePayload(t: ^testing.Test) {
-	// Exceed Windows CreateProcess 32 KB command-line limit to ensure temp-file staging works.
+fun TestNativeTlsConfigAndLargeWirePayload(t: ^testing.Test) {
+	// Native pure-Lin TLS 1.3 transport streams large (>40 KiB) payloads directly over sockets with zero temp files or curl.
 	var payload = "0123456789"
 	var i = 0
 	for i < 12 {
@@ -350,20 +350,37 @@ fun TestStageCurlBodyLargePayload(t: ^testing.Test) {
 	}
 	t.Equal(payload.Len(), 40960)
 
-	let path = match StageCurlBody(payload) {
-		.Ok(p) => p
+	let tlsCfg = match BuildTlsClientConfig("api.openai.com", 30000, "") {
+		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("StageCurlBody failed: " + e.Format())
+			t.Fail("BuildTlsClientConfig failed: " + e.Format())
 			return
 		}
 	}
+	t.Equal(tlsCfg.serverName, "api.openai.com")
+	t.Equal(tlsCfg.insecureSkipVerify, false)
+	t.Equal(tlsCfg.readTimeoutMs, 30000)
 
-	defer {
-		_ = fs.Remove(path)
+	// Invalid PEM root CA must fail closed.
+	match BuildTlsClientConfig("api.openai.com", 5000, "not-a-pem") {
+		.Ok(_) => t.Fail("invalid rootCaPem must fail")
+		.Err(e) => t.Equal(e.kind == .InvalidConfig, true)
 	}
 
-	match fs.ReadText(path) {
-		.Ok(content) => t.Equal(content.Len(), 40960)
-		.Err(e) => t.Fail("failed to read staged body: " + e.ToString())
+	let u = match http.ParseUrl("https://api.openai.com/v1/chat/completions") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
 	}
+	let wire = FormatHttp11Wire(
+		HttpRequestSpec{
+			method: "POST"
+			url: "https://api.openai.com/v1/chat/completions"
+			headers: [:]
+			body: payload
+			timeoutMs: 5000
+		},
+		u,
+	)
+	t.Equal(wire.Contains("Content-Length: 40960\r\n"), true)
+	t.Equal(wire.Len() > 40960, true)
 }

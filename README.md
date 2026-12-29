@@ -1,27 +1,29 @@
 # llm
 
-Pure-Lin, zero-dependency OpenAI-compatible LLM HTTP API client for the [Lin](https://github.com/linlang-dev/lin) programming language.
+Pure-Lin multi-provider LLM HTTP/HTTPS API client for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
-Works out of the box with **OpenAI**, **DeepSeek**, **Ollama**, and any custom OpenAI-compatible gateway (vLLM, LM Studio, OpenRouter, LiteLLM, etc.).
+Works out of the box with **OpenAI**, **Anthropic (Claude Messages API)**, **Google Gemini (GenerateContent API)**, **DeepSeek**, **Ollama**, and any custom OpenAI-compatible gateway (vLLM, LM Studio, OpenRouter, LiteLLM, etc.).
 
 ## Features
 
-- **Pure Lin (`[pure]`), Zero External Dependencies**: No `std.ffi`, `@Extern`, or `@Link` in library code. Core models, RFC 8259 JSON codec (with `F64` decimals/exponents and UTF-16 surrogate escapes), error parser, and SSE streaming parser are completely target-independent (even tested on `wasm32-wasi`).
-- **Provider Presets & Custom Endpoints**: `ClientConfig.OpenAI`, `ClientConfig.DeepSeek`, `ClientConfig.Ollama`, `ClientConfig.OllamaAt`, and `ClientConfig.Custom` with URL normalization, `organization`, `timeoutMs`, and sanitized `extraHeaders`.
-- **Full OpenAI-Compatible Models**:
+- **100% Pure Lin (`[pure]`), Native TLS 1.3**: Built strictly on pure-Lin `lin-community/tls` with zero FFI and zero `curl` subprocesses. Core models, RFC 8259 JSON codec (with `F64` decimals/exponents and UTF-16 surrogate escapes), Anthropic/Gemini codecs, error parser, and SSE streaming parser are completely target-independent (`wasm32-wasi` verified).
+- **Multi-Provider Presets & Custom Endpoints**: `ClientConfig.OpenAI`, `ClientConfig.Anthropic`, `ClientConfig.Gemini`, `ClientConfig.DeepSeek`, `ClientConfig.Ollama`, `ClientConfig.OllamaAt`, and `ClientConfig.Custom` with URL normalization, `organization`, `timeoutMs`, custom `rootCaPem`, and sanitized `extraHeaders`.
+- **Full OpenAI-Compatible, Anthropic & Gemini Models**:
   - `ChatMessage` (`System`, `User`, `Assistant`, `AssistantToolCalls`, `Tool`)
   - Function / Tool calling (`ToolDef`, `ToolCall`, streaming `ToolCallDelta`)
   - `ChatRequest` (`model`, `messages`, `temperature`, `topP`, `maxTokens`, `stop`, `stream`, `tools`, `responseFormat` including `Text`, `JsonObject`, and `JsonSchema`) & `ChatResponse` (`FirstContent()`, `FirstMessage()`, `FirstToolCalls()`, `FirstFinishReason()`)
+  - Anthropic Messages API (`Client.AnthropicChat`, `Client.AnthropicChatStream`, `EncodeAnthropicRequest`, `DecodeAnthropicResponse`, `ParseAnthropicSseEvent`, `AccumulateAnthropicStream`)
+  - Google Gemini GenerateContent API (`Client.GeminiGenerate`, `Client.GeminiGenerateStream`, `EncodeGeminiRequest`, `DecodeGeminiResponse`, `AccumulateGeminiStream`, `ValidateGeminiModelName`)
   - `EmbeddingRequest` (`Single`, `Batch`, `dimensions`, `encodingFormat`) & `EmbeddingResponse` (`FirstEmbedding()`)
   - `ModelInfo` & `ListModelsResponse` (`ModelIds()`)
   - Structured `LlmError` (`kind`, `status`, `errorType`, `code`, `param`, `message`, `IsRateLimit()`, `IsAuthError()`, `IsRetryable()`)
 - **Incremental SSE Streaming Parser & Accumulator**:
   - `SseParser`, `ParseSseLine`, `ParseChatChunk`, `StreamAccumulator`, and `AccumulateStream`
   - Handles arbitrary chunk boundaries, CRLF/LF/CR endings, comments (`: keep-alive`), `data: [DONE]`, `reasoning_content` (e.g. DeepSeek R1), and interleaved parallel tool-call deltas
-- **HTTP/1.1 & HTTPS Transport (`@When(BuildTarget.HAS_NET)`)**:
-  - `Client.Chat`, `Client.ChatStream`, `Client.Embeddings`, and `Client.ListModels`
+- **HTTP/1.1 & Native Pure-Lin TLS 1.3 HTTPS Transport (`@When(BuildTarget.HAS_NET)`)**:
+  - `Client.Chat`, `Client.ChatStream`, `Client.AnthropicChat`, `Client.AnthropicChatStream`, `Client.GeminiGenerate`, `Client.GeminiGenerateStream`, `Client.Embeddings`, and `Client.ListModels`
   - Native `std.net` HTTP/1.1 client with `Content-Length` and RFC 9112 `Transfer-Encoding: chunked` streaming for `http://` endpoints (Ollama, vLLM, local proxies)
-  - System TLS via `std.process.Command` (`curl`, zero shell interpolation) for `https://` endpoints
+  - Native pure-Lin `tls.TlsClient.Connect` TLS 1.3 HTTPS/1.1 + incremental SSE streaming for `https://` endpoints (strict X.509 & system/custom Root CA verification, zero `curl`)
 
 ## Installation
 

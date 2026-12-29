@@ -1,0 +1,113 @@
+//! Unit & loopback tests for Anthropic Messages API, Google Gemini GenerateContent API,
+//! and native pure-Lin TLS 1.3 HTTPS transport.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+fun TestAnthropicRequestResponseAndSseStream(t: ^testing.Test) {
+	let cli = Client.Anthropic("sk-ant-test-key")
+	let req = ChatRequest.New("claude-3-7-sonnet", [ChatMessage.System("Be concise."), ChatMessage.User("Hello Claude")])
+		.WithMaxTokens(512)
+		.WithTemperature(0.3)
+
+	let spec = cli.BuildAnthropicHttpRequest(req)
+	t.Equal(spec.method, "POST", "Anthropic POST")
+	t.Equal(spec.url, "https://api.anthropic.com/v1/messages", "Anthropic endpoint")
+	t.Equal(spec.headers.Get("x-api-key") ?? "", "sk-ant-test-key", "x-api-key header")
+	t.Equal(spec.headers.Get("anthropic-version") ?? "", "2023-06-01", "anthropic-version header")
+	t.Equal(spec.body.Contains(#""system":"Be concise.""#), true, "system extracted to top level")
+	t.Equal(spec.body.Contains(#""max_tokens":512"#), true, "max_tokens encoded")
+
+	let rawResp = #"{"id":"msg_01","type":"message","role":"assistant","model":"claude-3-7-sonnet","content":[{"type":"text","text":"Hi there!"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":5}}"#
+	let resp = match DecodeAnthropicResponse(rawResp) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(resp.id, "msg_01", "Anthropic id")
+	t.Equal(resp.FirstContent(), "Hi there!", "Anthropic text")
+	t.Equal(resp.usage.totalTokens, 17, "Anthropic usage")
+
+	let sse = """
+		event: message_start
+		data: {"type":"message_start","message":{"id":"msg_s1","model":"claude-3-7-sonnet","usage":{"input_tokens":10}}}
+
+
+		""" + """
+		event: content_block_delta
+		data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}
+
+
+		""" + """
+		event: content_block_delta
+		data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"World!"}}
+
+
+		""" + """
+		event: message_delta
+		data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}
+
+
+		""" + #"event: message_stop\#ndata: {"type":"message_stop"}\#n\#n"#
+	let streamed = match AccumulateAnthropicStream(sse) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(streamed.id, "msg_s1", "Anthropic SSE id")
+	t.Equal(streamed.FirstContent(), "Hello World!", "Anthropic SSE accumulated deltas")
+	t.Equal(streamed.usage.totalTokens, 18, "Anthropic SSE usage")
+}
+
+@Test
+fun TestGeminiRequestResponseSseAndModelValidation(t: ^testing.Test) {
+	let cli = Client.Gemini("AIza-test-key")
+	let req = ChatRequest.New("gemini-2.5-pro", [
+		ChatMessage.System("Helpful assistant"),
+		ChatMessage.User("Hi"),
+		ChatMessage.Assistant("Hello"),
+		ChatMessage.User("2+2?"),
+	])
+		.WithMaxTokens(256)
+		.WithStream(true)
+
+	let spec = match cli.BuildGeminiHttpRequest(req) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(
+		spec.url,
+		"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+		"Gemini stream URL",
+	)
+	t.Equal(spec.headers.Get("x-goog-api-key") ?? "", "AIza-test-key", "x-goog-api-key header")
+	t.Equal(spec.body.Contains(#""systemInstruction""#), true, "systemInstruction encoded")
+	t.Equal(spec.body.Contains(#""role":"model""#), true, "assistant mapped to model role")
+
+	// Path traversal model name MUST fail closed!
+	match cli.BuildGeminiHttpRequest(ChatRequest.New("../evil?x=1", [ChatMessage.User("hi")])) {
+		.Ok(_) => t.Fail("traversal model name must fail")
+		.Err(e) => t.Equal(e.kind == .InvalidConfig, true, "traversal model rejected")
+	}
+
+	let rawResp = #"{"candidates":[{"content":{"parts":[{"text":"4"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"totalTokenCount":11},"modelVersion":"gemini-2.5-pro"}"#
+	let resp = match DecodeGeminiResponse(rawResp, "gemini-2.5-pro") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(resp.FirstContent(), "4", "Gemini content decoded")
+	t.Equal(resp.usage.totalTokens, 11, "Gemini usage decoded")
+
+	let sse = #"data: {"candidates":[{"content":{"parts":[{"text":"Four "}]}}]}\#n\#n"# + """
+		data: {"candidates":[{"content":{"parts":[{"text":"(4)"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3,"totalTokenCount":12}}
+
+
+		"""
+	let streamed = match AccumulateGeminiStream(sse, "gemini-2.5-pro") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(streamed.FirstContent(), "Four (4)", "Gemini SSE accumulated")
+	t.Equal(streamed.usage.totalTokens, 12, "Gemini SSE usage")
+}

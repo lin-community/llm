@@ -1,0 +1,288 @@
+//! Network execution methods (`HAS_NET`) for Anthropic Messages API and Google Gemini GenerateContent API
+//! over HTTP/1.1 and native pure-Lin TLS 1.3 HTTPS with incremental SSE streaming.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+import std.net
+import std.strings
+import std.time
+
+fun ExecutePlainHttpSseEvents(
+	spec: HttpRequestSpec,
+	u: http.ParsedUrl,
+	onEvent: (SseEvent) -> Bool ! LlmError,
+) -> Unit ! LlmError {
+	let addrs = match net.Resolve(u.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
+	}
+	if addrs.Len() == 0 {
+		return .Err(LlmError.Transport("dns resolve failed: no addresses returned"))
+	}
+	var conn = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], u.port)) {
+		.Ok(c) => c
+		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e.ToString()))
+	}
+	defer {
+		conn.Close()
+	}
+	if spec.timeoutMs > 0 {
+		conn.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
+		conn.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
+	}
+	let wire = FormatHttp11Wire(spec, u)
+	if let .Err(e) = SendAllTcp(var conn, wire) {
+		return .Err(LlmError.Transport("http send failed: " + e))
+	}
+	let pair = try ReadHttpHead(var conn)
+	let resp = pair.0
+	let leftover = pair.1
+	if resp.status < 200 || resp.status >= 300 {
+		let errBody = try ReadHttpBodyComplete(var conn, resp, leftover)
+		return .Err(ParseErrorResponse(resp.status, errBody))
+	}
+
+	var parser = SseParser.New()
+	if IsChunkedTransfer(resp.headers) {
+		var dec = ChunkedDecoder.New()
+		let first = match dec.Feed(leftover) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LlmError.Parse(e))
+		}
+		if first.Len() > 0 {
+			let evs = parser.Feed(first)
+			var i = 0
+			for i < evs.Len() {
+				if try onEvent(evs[i]) {
+					return .Ok(.())
+				}
+				i += 1
+			}
+		}
+		for !dec.done {
+			let rawChunk = match RecvTcpChunk(var conn, 4096) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
+			}
+			if rawChunk.Len() == 0 {
+				break
+			}
+			let decoded = match dec.Feed(rawChunk) {
+				.Ok(s) => s
+				.Err(e) => return .Err(LlmError.Parse(e))
+			}
+			if decoded.Len() > 0 {
+				let evs = parser.Feed(decoded)
+				var i = 0
+				for i < evs.Len() {
+					if try onEvent(evs[i]) {
+						return .Ok(.())
+					}
+					i += 1
+				}
+			}
+		}
+	} else {
+		let hasCl: ?I64 = match GetHeaderCI(resp.headers, "Content-Length") {
+			.Some(s) => I64.Parse(s.Trim())
+			.None => .None
+		}
+		var readBytes = leftover.Len()
+		if leftover.Len() > 0 {
+			let evs = parser.Feed(leftover)
+			var i = 0
+			for i < evs.Len() {
+				if try onEvent(evs[i]) {
+					return .Ok(.())
+				}
+				i += 1
+			}
+		}
+		for {
+			if let .Some(need) = hasCl {
+				if readBytes >= need {
+					break
+				}
+			}
+			let rawChunk = match RecvTcpChunk(var conn, 4096) {
+				.Ok(c) => c
+				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
+			}
+			if rawChunk.Len() == 0 {
+				break
+			}
+			readBytes += rawChunk.Len()
+			let evs = parser.Feed(rawChunk)
+			var i = 0
+			for i < evs.Len() {
+				if try onEvent(evs[i]) {
+					return .Ok(.())
+				}
+				i += 1
+			}
+		}
+	}
+	let tail = parser.Finish()
+	var ti = 0
+	for ti < tail.Len() {
+		if try onEvent(tail[ti]) {
+			return .Ok(.())
+		}
+		ti += 1
+	}
+	.Ok(.())
+}
+
+def Client {
+	/// Sends a non-streaming Anthropic Messages API request (`POST /messages`).
+	pub fun AnthropicChat(self, req: ChatRequest) -> ChatResponse ! LlmError {
+		if req.model.Trim() == "" {
+			return .Err(LlmError.InvalidConfig("anthropic: model must not be empty"))
+		}
+		var effectiveReq = req
+		effectiveReq.stream = false
+		let spec = self.BuildAnthropicHttpRequest(effectiveReq)
+		let resp = try self.DoRequest(spec)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(ParseErrorResponse(resp.status, resp.body))
+		}
+		DecodeAnthropicResponse(resp.body)
+	}
+
+	/// Sends a streaming Anthropic Messages API request (`content_block_delta` SSE), invoking `onDelta` for each text delta.
+	pub fun AnthropicChatStream(self, req: ChatRequest, onDelta: (String) -> Unit) -> ChatResponse ! LlmError {
+		if req.model.Trim() == "" {
+			return .Err(LlmError.InvalidConfig("anthropic: model must not be empty"))
+		}
+		var effectiveReq = req
+		effectiveReq.stream = true
+		let spec = self.BuildAnthropicHttpRequest(effectiveReq)
+		let u = match http.ParseUrl(spec.url) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(LlmError.InvalidConfig(e.ToString()))
+		}
+		let idBox = box ""
+		let modelBox = box req.model
+		let stopBox = box ""
+		let inTokBox = box 0
+		let outTokBox = box 0
+		let textSb = StringBuilder.New()
+		let handler: (SseEvent) -> Bool ! LlmError = (ev: SseEvent) => {
+			let parsed = try ParseAnthropicSseEvent(ev)
+			if parsed.id != "" {
+				*idBox = parsed.id
+			}
+			if parsed.model != "" {
+				*modelBox = parsed.model
+			}
+			if parsed.deltaText != "" {
+				textSb.Append(parsed.deltaText)
+				onDelta(parsed.deltaText)
+			}
+			if parsed.stopReason != "" {
+				*stopBox = parsed.stopReason
+			}
+			if parsed.inputTokens > 0 {
+				*inTokBox = parsed.inputTokens
+			}
+			if parsed.outputTokens > 0 {
+				*outTokBox = parsed.outputTokens
+			}
+			.Ok(parsed.isDone)
+		}
+		if u.scheme == "https" {
+			try ExecuteHttpsTlsSseEvents(spec, u, self.config.rootCaPem, handler)
+		} else {
+			try ExecutePlainHttpSseEvents(spec, u, handler)
+		}
+		.Ok(ChatResponse{
+			id: *idBox
+			object: "anthropic.message"
+			created: 0
+			model: *modelBox
+			choices: [
+				ChatChoice{
+					index: 0
+					message: ChatMessage.Assistant(textSb.Build())
+					finishReason: *stopBox
+				},
+			]
+			usage: Usage{
+				promptTokens: *inTokBox
+				completionTokens: *outTokBox
+				totalTokens: SafeAddI64(*inTokBox, *outTokBox)
+			}
+		})
+	}
+
+	/// Sends a non-streaming Google Gemini `generateContent` request (`x-goog-api-key`).
+	pub fun GeminiGenerate(self, req: ChatRequest) -> ChatResponse ! LlmError {
+		var effectiveReq = req
+		effectiveReq.stream = false
+		let spec = try self.BuildGeminiHttpRequest(effectiveReq)
+		let resp = try self.DoRequest(spec)
+		if resp.status < 200 || resp.status >= 300 {
+			return .Err(ParseErrorResponse(resp.status, resp.body))
+		}
+		DecodeGeminiResponse(resp.body, req.model)
+	}
+
+	/// Sends a streaming Google Gemini `streamGenerateContent?alt=sse` request, invoking `onDelta` for each text delta.
+	pub fun GeminiGenerateStream(self, req: ChatRequest, onDelta: (String) -> Unit) -> ChatResponse ! LlmError {
+		var effectiveReq = req
+		effectiveReq.stream = true
+		let spec = try self.BuildGeminiHttpRequest(effectiveReq)
+		let u = match http.ParseUrl(spec.url) {
+			.Ok(parsed) => parsed
+			.Err(e) => return .Err(LlmError.InvalidConfig(e.ToString()))
+		}
+		let textSb = StringBuilder.New()
+		let finishBox = box ""
+		let modelBox = box req.model
+		let usageBox = box Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+		let handler: (SseEvent) -> Bool ! LlmError = (ev: SseEvent) => {
+			let data = ev.data.Trim()
+			if data == "[DONE]" {
+				return .Ok(true)
+			}
+			if data != "" {
+				let chunk = try DecodeGeminiResponse(data, req.model)
+				let piece = chunk.FirstContent()
+				if piece != "" {
+					textSb.Append(piece)
+					onDelta(piece)
+				}
+				if chunk.choices.Len() > 0 && chunk.choices[0].finishReason != "" {
+					*finishBox = chunk.choices[0].finishReason
+				}
+				if chunk.model != "" {
+					*modelBox = chunk.model
+				}
+				if chunk.usage.totalTokens > 0 {
+					*usageBox = chunk.usage
+				}
+			}
+			.Ok(false)
+		}
+		if u.scheme == "https" {
+			try ExecuteHttpsTlsSseEvents(spec, u, self.config.rootCaPem, handler)
+		} else {
+			try ExecutePlainHttpSseEvents(spec, u, handler)
+		}
+		.Ok(ChatResponse{
+			id: ""
+			object: "gemini.generateContent"
+			created: 0
+			model: *modelBox
+			choices: [
+				ChatChoice{
+					index: 0
+					message: ChatMessage.Assistant(textSb.Build())
+					finishReason: *finishBox
+				},
+			]
+			usage: *usageBox
+		})
+	}
+}
