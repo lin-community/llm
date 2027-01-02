@@ -68,6 +68,8 @@ pub struct SseParser {
 	skipLeadingLf: Bool
 	started: Bool
 	eventType: String
+	hasData: Bool
+	firstData: String
 	dataLines: List[String]
 	lastEventId: String
 	retry: ?I64
@@ -81,37 +83,49 @@ def SseParser {
 			skipLeadingLf: false
 			started: false
 			eventType: ""
+			hasData: false
+			firstData: ""
 			dataLines: []
 			lastEventId: ""
 			retry: .None
 		}
 	}
 
+	@Inline
+	fun PushData(var self, value: String) {
+		if !self.hasData {
+			self.hasData = true
+			self.firstData = value
+		} else {
+			self.dataLines.Push(value)
+		}
+	}
+
 	fun DispatchEvent(var self) -> ?SseEvent {
-		let n = self.dataLines.Len()
-		if n == 0 {
+		if !self.hasData {
 			self.eventType = ""
 			self.retry = .None
 			return .None
 		}
-		let payload = if n == 1 {
-			self.dataLines[0]
+		let extra = self.dataLines.Len()
+		let payload = if extra == 0 {
+			self.firstData
 		} else {
-			var est: I64 = n - 1
+			var est: I64 = self.firstData.Len() + extra
 			var k: I64 = 0
-			for k < n {
+			for k < extra {
 				est += self.dataLines[k].Len()
 				k += 1
 			}
 			let sb = StringBuilder.WithCapacity(est)
+			sb.Append(self.firstData)
 			var i = 0
-			for i < n {
-				if i > 0 {
-					sb.AppendByte(b'\n')
-				}
+			for i < extra {
+				sb.AppendByte(b'\n')
 				sb.Append(self.dataLines[i])
 				i += 1
 			}
+			self.dataLines.Clear()
 			sb.Build()
 		}
 		let ev = SseEvent{
@@ -120,58 +134,61 @@ def SseParser {
 			id: self.lastEventId
 			retry: self.retry
 		}
+		self.hasData = false
+		self.firstData = ""
 		self.eventType = ""
-		self.dataLines.Clear()
 		self.retry = .None
 		.Some(ev)
 	}
 
-	fun ProcessLine(var self, line: String, events: List[SseEvent]) {
-		let raw = line.Bytes()
-		let n = raw.Len()
+	fun ProcessLineRange(var self, src: String, raw: Slice[U8], start: I64, end: I64, events: List[SseEvent]) {
+		let n = end - start
 		if n == 0 {
 			if let .Some(ev) = self.DispatchEvent() {
 				events.Push(ev)
 			}
 			return
 		}
-		let b0 = raw[0]
+		let b0 = raw[start]
 		if b0 == b':' {
 			return
 		}
 		// Fast path for the most common SSE line: `data:...`
-		if n >= 5 && b0 == b'd' && raw[1] == b'a' && raw[2] == b't' && raw[3] == b'a' && raw[4] == b':' {
-			var valStart = 5
-			if valStart < n && raw[valStart] == b' ' {
+		if n >= 5 && b0 == b'd' && raw[start + 1] == b'a' && raw[start + 2] == b't' &&
+				raw[start + 3] == b'a' && raw[start + 4] == b':' {
+			var valStart = start + 5
+			if valStart < end && raw[valStart] == b' ' {
 				valStart += 1
 			}
-			self.dataLines.Push(line.Slice(valStart, n))
+			self.PushData(src.Slice(valStart, end))
 			return
 		}
 		var colon = -1
-		var i = 0
-		for i < n {
+		var i = start
+		for i < end {
 			if raw[i] == b':' {
 				colon = i
 				break
 			}
 			i += 1
 		}
-		let fieldLen = if colon < 0 { n } else { colon }
+		let fieldLen = if colon < 0 { n } else { colon - start }
 		let value = if colon < 0 {
 			""
 		} else {
 			var valStart = colon + 1
-			if valStart < n && raw[valStart] == b' ' {
+			if valStart < end && raw[valStart] == b' ' {
 				valStart += 1
 			}
-			line.Slice(valStart, n)
+			src.Slice(valStart, end)
 		}
-		if fieldLen == 4 && b0 == b'd' && raw[1] == b'a' && raw[2] == b't' && raw[3] == b'a' {
-			self.dataLines.Push(value)
-		} else if fieldLen == 5 && b0 == b'e' && raw[1] == b'v' && raw[2] == b'e' && raw[3] == b'n' && raw[4] == b't' {
+		if fieldLen == 4 && b0 == b'd' && raw[start + 1] == b'a' && raw[start + 2] == b't' &&
+				raw[start + 3] == b'a' {
+			self.PushData(value)
+		} else if fieldLen == 5 && b0 == b'e' && raw[start + 1] == b'v' && raw[start + 2] == b'e' &&
+				raw[start + 3] == b'n' && raw[start + 4] == b't' {
 			self.eventType = value
-		} else if fieldLen == 2 && b0 == b'i' && raw[1] == b'd' {
+		} else if fieldLen == 2 && b0 == b'i' && raw[start + 1] == b'd' {
 			let vraw = value.Bytes()
 			var hasNul = false
 			var k = 0
@@ -185,7 +202,8 @@ def SseParser {
 			if !hasNul {
 				self.lastEventId = value
 			}
-		} else if fieldLen == 5 && b0 == b'r' && raw[1] == b'e' && raw[2] == b't' && raw[3] == b'r' && raw[4] == b'y' {
+		} else if fieldLen == 5 && b0 == b'r' && raw[start + 1] == b'e' && raw[start + 2] == b't' &&
+				raw[start + 3] == b'r' && raw[start + 4] == b'y' {
 			if let .Some(ms) = ParseNonNegAsciiInt(value) {
 				self.retry = .Some(ms)
 			}
@@ -222,38 +240,79 @@ def SseParser {
 		var segStart = pos
 		for pos < chunkLen {
 			let b = rawChunk[pos]
-			if b == b'\n' || b == b'\r' {
-				let linePart = if pos == segStart {
-					""
+			if b != b'\n' && b != b'\r' {
+				pos += 1
+				continue
+			}
+			if self.pending.Len() > 0 {
+				let fullLine = if pos == segStart {
+					self.pending
 				} else {
-					chunk.Slice(segStart, pos)
+					self.pending + chunk.Slice(segStart, pos)
 				}
-				let fullLine = if self.pending.Len() > 0 {
-					let joined = self.pending + linePart
-					self.pending = ""
-					joined
-				} else {
-					linePart
-				}
-				self.ProcessLine(fullLine, events)
-				if b == b'\r' {
-					if pos + 1 < chunkLen {
-						if rawChunk[pos + 1] == b'\n' {
-							pos += 2
-						} else {
-							pos += 1
+				self.pending = ""
+				let fraw = fullLine.Bytes()
+				self.ProcessLineRange(fullLine, fraw, 0, fraw.Len(), events)
+			} else {
+				let lineLen = pos - segStart
+				if lineLen == 0 {
+					if self.hasData {
+						if self.dataLines.Len() == 0 {
+							events.Push(SseEvent{
+								event: self.eventType
+								data: self.firstData
+								id: self.lastEventId
+								retry: self.retry
+							})
+							self.hasData = false
+							self.firstData = ""
+							self.eventType = ""
+							self.retry = .None
+						} else if let .Some(ev) = self.DispatchEvent() {
+							events.Push(ev)
 						}
 					} else {
-						self.skipLeadingLf = true
+						self.eventType = ""
+						self.retry = .None
+					}
+				} else {
+					let b0 = rawChunk[segStart]
+					if b0 == b':' {
+						// Comment line: ignore without slicing.
+					} else if lineLen >= 5 && b0 == b'd' && rawChunk[segStart + 1] == b'a' &&
+							rawChunk[segStart + 2] == b't' && rawChunk[segStart + 3] == b'a' &&
+							rawChunk[segStart + 4] == b':' {
+						var valStart = segStart + 5
+						if valStart < pos && rawChunk[valStart] == b' ' {
+							valStart += 1
+						}
+						let val = chunk.Slice(valStart, pos)
+						if !self.hasData {
+							self.hasData = true
+							self.firstData = val
+						} else {
+							self.dataLines.Push(val)
+						}
+					} else {
+						self.ProcessLineRange(chunk, rawChunk, segStart, pos, events)
+					}
+				}
+			}
+			if b == b'\r' {
+				if pos + 1 < chunkLen {
+					if rawChunk[pos + 1] == b'\n' {
+						pos += 2
+					} else {
 						pos += 1
 					}
 				} else {
+					self.skipLeadingLf = true
 					pos += 1
 				}
-				segStart = pos
 			} else {
 				pos += 1
 			}
+			segStart = pos
 		}
 
 		if segStart < chunkLen {
@@ -273,7 +332,8 @@ def SseParser {
 		if self.pending.Len() > 0 {
 			let rem = self.pending
 			self.pending = ""
-			self.ProcessLine(rem, events)
+			let rraw = rem.Bytes()
+			self.ProcessLineRange(rem, rraw, 0, rraw.Len(), events)
 		}
 		if let .Some(ev) = self.DispatchEvent() {
 			events.Push(ev)

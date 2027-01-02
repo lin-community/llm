@@ -1,0 +1,274 @@
+//! Target-independent Google Gemini GenerateContent API (`x-goog-api-key`, `?alt=sse`)
+//! request/response codecs, SSE stream accumulator, and HTTP request builder.
+
+import std.strings
+
+/// Validates a Gemini model identifier against URL path injection (`/`, `\`, `?`, `#`, `..`).
+pub fun ValidateGeminiModelName(model: String) -> Unit ! LlmError {
+	let m = model.Trim()
+	if m.Len() == 0 {
+		return .Err(LlmError.InvalidConfig("gemini: model must not be empty"))
+	}
+	if m.Contains("/") || m.Contains("\\") || m.Contains("?") || m.Contains("#") ||
+			m.Contains("..") || m.Contains(" ") {
+		return .Err(LlmError.InvalidConfig("gemini: invalid model identifier"))
+	}
+	.Ok(.())
+}
+
+/// Encodes a `ChatRequest` into Google Gemini `generateContent` JSON.
+pub fun EncodeGeminiRequest(req: ChatRequest) -> String {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("{")
+	var needComma = false
+
+	let sysBuf = StringBuilder.New()
+	let turns: List[ChatMessage] = []
+	var i: I64 = 0
+	for i < req.messages.Len() {
+		let m = req.messages[i]
+		if m.role == "system" {
+			if sysBuf.Len() > 0 {
+				sysBuf.Append("\n")
+			}
+			sysBuf.Append(m.content)
+		} else {
+			turns.Push(m)
+		}
+		i += 1
+	}
+	let sysText = sysBuf.Build()
+	if sysText.Len() > 0 {
+		AppendJsonKey(sb, var needComma, "systemInstruction")
+		sb.Append(#"{"parts":[{"text":"#)
+		AppendJsonString(sb, sysText)
+		sb.Append("}]}")
+	}
+
+	AppendJsonKey(sb, var needComma, "contents")
+	sb.Append("[")
+	var ti: I64 = 0
+	for ti < turns.Len() {
+		if ti > 0 {
+			sb.AppendByte(b',')
+		}
+		let m = turns[ti]
+		let role = if m.role == "assistant" || m.role == "model" {
+			"model"
+		} else {
+			"user"
+		}
+		sb.Append(#"{"role":"#)
+		AppendJsonString(sb, role)
+		sb.Append(#","parts":[{"text":"#)
+		AppendJsonString(sb, m.content)
+		sb.Append("}]}")
+		ti += 1
+	}
+	sb.Append("]")
+
+	let hasGenCfg = (match req.temperature {
+		.Some(_) => true
+		.None => false
+	}) ||
+		(match req.topP {
+		.Some(_) => true
+		.None => false
+	}) ||
+		(match req.maxTokens {
+		.Some(_) => true
+		.None => false
+	}) ||
+		req.stop.Len() > 0
+	if hasGenCfg {
+		AppendJsonKey(sb, var needComma, "generationConfig")
+		sb.Append("{")
+		var gcComma = false
+		if let .Some(temp) = req.temperature {
+			AppendJsonKey(sb, var gcComma, "temperature")
+			sb.Append(temp.ToString())
+		}
+		if let .Some(tp) = req.topP {
+			AppendJsonKey(sb, var gcComma, "topP")
+			sb.Append(tp.ToString())
+		}
+		if let .Some(mt) = req.maxTokens {
+			AppendJsonKey(sb, var gcComma, "maxOutputTokens")
+			sb.AppendI64(mt)
+		}
+		if req.stop.Len() > 0 {
+			AppendJsonKey(sb, var gcComma, "stopSequences")
+			sb.Append("[")
+			var si: I64 = 0
+			for si < req.stop.Len() {
+				if si > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendJsonString(sb, req.stop[si])
+				si += 1
+			}
+			sb.Append("]")
+		}
+		sb.Append("}")
+	}
+	sb.Append("}")
+	sb.Build()
+}
+
+/// Decodes a Google Gemini `generateContent` JSON response (or single SSE chunk) into a unified `ChatResponse`.
+pub fun DecodeGeminiResponse(raw: String, model: String) -> ChatResponse ! LlmError {
+	let root = match ParseJson(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(LlmError.Parse("gemini response: " + e))
+	}
+	let textSb = StringBuilder.New()
+	var finishReason = ""
+	if let .Some(candsVal) = (*root).Get("candidates") {
+		if let .Some(cands) = (*candsVal).AsArr() {
+			if cands.Len() > 0 {
+				let c0 = cands[0]
+				if let .Some(fr) = (*c0).Get("finishReason") {
+					finishReason = (*fr).AsStr() ?? ""
+				}
+				if let .Some(contentVal) = (*c0).Get("content") {
+					if let .Some(partsVal) = (*contentVal).Get("parts") {
+						if let .Some(parts) = (*partsVal).AsArr() {
+							var pi: I64 = 0
+							for pi < parts.Len() {
+								if let .Some(tv) = (*parts[pi]).Get("text") {
+									if let .Some(s) = (*tv).AsStr() {
+										textSb.Append(s)
+									}
+								}
+								pi += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	var promptTok: I64 = 0
+	var compTok: I64 = 0
+	var totalTok: I64 = 0
+	if let .Some(uVal) = (*root).Get("usageMetadata") {
+		if let .Some(pt) = (*uVal).Get("promptTokenCount") {
+			promptTok = (*pt).AsI64() ?? 0
+		}
+		if let .Some(ct) = (*uVal).Get("candidatesTokenCount") {
+			compTok = (*ct).AsI64() ?? 0
+		}
+		if let .Some(tt) = (*uVal).Get("totalTokenCount") {
+			totalTok = (*tt).AsI64() ?? 0
+		}
+	}
+	if totalTok == 0 {
+		totalTok = SafeAddI64(promptTok, compTok)
+	}
+	let respModel = match (*root).Get("modelVersion") {
+		.Some(v) => (*v).AsStr() ?? model
+		.None => model
+	}
+	.Ok(ChatResponse{
+		id: ""
+		object: "gemini.generateContent"
+		created: 0
+		model: respModel
+		choices: [
+			ChatChoice{
+				index: 0
+				message: ChatMessage.Assistant(textSb.Build())
+				finishReason: finishReason
+			},
+		]
+		usage: Usage{
+			promptTokens: promptTok
+			completionTokens: compTok
+			totalTokens: totalTok
+		}
+	})
+}
+
+/// Accumulates a complete Gemini `streamGenerateContent?alt=sse` body into a unified `ChatResponse`.
+pub fun AccumulateGeminiStream(rawSse: String, model: String) -> ChatResponse ! LlmError {
+	var parser = SseParser.New()
+	let events = parser.Feed(rawSse)
+	let tail = parser.Finish()
+	var i: I64 = 0
+	for i < tail.Len() {
+		events.Push(tail[i])
+		i += 1
+	}
+	let textSb = StringBuilder.New()
+	var finishReason = ""
+	var respModel = model
+	var usage = Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+	var ei: I64 = 0
+	for ei < events.Len() {
+		let data = events[ei].data.Trim()
+		if data != "" && data != "[DONE]" {
+			let chunk = try DecodeGeminiResponse(data, model)
+			textSb.Append(chunk.FirstContent())
+			if chunk.choices.Len() > 0 && chunk.choices[0].finishReason != "" {
+				finishReason = chunk.choices[0].finishReason
+			}
+			if chunk.model != "" {
+				respModel = chunk.model
+			}
+			if chunk.usage.totalTokens > 0 {
+				usage = chunk.usage
+			}
+		}
+		ei += 1
+	}
+	.Ok(ChatResponse{
+		id: ""
+		object: "gemini.generateContent"
+		created: 0
+		model: respModel
+		choices: [
+			ChatChoice{
+				index: 0
+				message: ChatMessage.Assistant(textSb.Build())
+				finishReason: finishReason
+			},
+		]
+		usage: usage
+	})
+}
+
+def Client {
+	/// Builds a Google Gemini `generateContent` / `streamGenerateContent?alt=sse` `HttpRequestSpec` (`x-goog-api-key`).
+	pub fun BuildGeminiHttpRequest(self, req: ChatRequest) -> HttpRequestSpec ! LlmError {
+		try ValidateGeminiModelName(req.model)
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/json")
+		hdrs.Set("Accept", if req.stream {
+			"text/event-stream"
+		} else {
+			"application/json"
+		})
+		if self.config.apiKey != "" {
+			hdrs.Set("x-goog-api-key", SanitizeHeaderValue(self.config.apiKey))
+		}
+		for k, v in self.config.extraHeaders {
+			let ck = SanitizeHeaderValue(k)
+			if ck != "" {
+				hdrs.Set(ck, SanitizeHeaderValue(v))
+			}
+		}
+		let suffix = if req.stream {
+			"/models/" + req.model.Trim() + ":streamGenerateContent?alt=sse"
+		} else {
+			"/models/" + req.model.Trim() + ":generateContent"
+		}
+		.Ok(HttpRequestSpec{
+			method: "POST"
+			url: self.config.EndpointUrl(suffix)
+			headers: hdrs
+			body: EncodeGeminiRequest(req)
+			timeoutMs: self.config.timeoutMs
+			maxResponseBytes: self.config.maxResponseBytes
+		})
+	}
+}

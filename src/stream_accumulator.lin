@@ -1,0 +1,334 @@
+//! OpenAI streaming chat `StreamAccumulator` and full-stream `AccumulateStream` helper.
+
+import std.strings
+
+// --- Stream Accumulator ---
+
+struct ToolCallAcc {
+	index: I64
+	id: String
+	kind: String
+	name: String
+	arguments: StringBuilder
+}
+
+struct ChoiceAcc {
+	index: I64
+	role: String
+	content: StringBuilder
+	reasoning: StringBuilder
+	finishReason: String
+	toolCalls: List[ToolCallAcc]
+}
+
+/// Accumulates streaming `ChatChunk` deltas (text and tool calls) into a complete `ChatResponse`.
+pub struct StreamAccumulator {
+	id: String
+	object: String
+	created: I64
+	model: String
+	choices: List[ChoiceAcc]
+	usage: Usage
+	done: Bool
+}
+
+def StreamAccumulator {
+	/// Creates a fresh `StreamAccumulator`.
+	pub fun New() -> StreamAccumulator {
+		StreamAccumulator{
+			id: ""
+			object: "chat.completion"
+			created: 0
+			model: ""
+			choices: []
+			usage: Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
+			done: false
+		}
+	}
+
+	fun FindOrCreateChoice(var self, index: I64) -> I64 {
+		var i = 0
+		for i < self.choices.Len() {
+			if self.choices[i].index == index {
+				return i
+			}
+			i += 1
+		}
+		let pos = self.choices.Len()
+		self.choices.Push(ChoiceAcc{
+			index: index
+			role: "assistant"
+			content: StringBuilder.New()
+			reasoning: StringBuilder.New()
+			finishReason: ""
+			toolCalls: []
+		})
+		pos
+	}
+
+	/// Merges a single `ChatChunk` into the accumulator.
+	pub fun Push(var self, chunk: ChatChunk) {
+		if chunk.id != "" {
+			self.id = chunk.id
+		}
+		if chunk.created != 0 {
+			self.created = chunk.created
+		}
+		if chunk.model != "" {
+			self.model = chunk.model
+		}
+		if let .Some(u) = chunk.usage {
+			self.usage = u
+		}
+		var ci = 0
+		for ci < chunk.choices.Len() {
+			let ch = chunk.choices[ci]
+			let slot = self.FindOrCreateChoice(ch.index)
+			var acc = self.choices[slot]
+			if ch.delta.role != "" {
+				acc.role = ch.delta.role
+			}
+			if ch.delta.content != "" {
+				acc.content.Append(ch.delta.content)
+			}
+			if ch.delta.reasoningContent != "" {
+				acc.reasoning.Append(ch.delta.reasoningContent)
+			}
+			if ch.finishReason != "" {
+				acc.finishReason = ch.finishReason
+			}
+			var ti = 0
+			for ti < ch.delta.toolCalls.Len() {
+				let td = ch.delta.toolCalls[ti]
+				var found = -1
+				var k = 0
+				for k < acc.toolCalls.Len() {
+					if acc.toolCalls[k].index == td.index {
+						found = k
+						break
+					}
+					k += 1
+				}
+				if found < 0 {
+					found = acc.toolCalls.Len()
+					acc.toolCalls.Push(ToolCallAcc{
+						index: td.index
+						id: ""
+						kind: "function"
+						name: ""
+						arguments: StringBuilder.New()
+					})
+				}
+				var tc = acc.toolCalls[found]
+				if td.id != "" {
+					tc.id = td.id
+				}
+				if td.kind != "" {
+					tc.kind = td.kind
+				}
+				if td.name != "" {
+					tc.name = if tc.name == "" {
+						td.name
+					} else {
+						tc.name + td.name
+					}
+				}
+				if td.arguments != "" {
+					tc.arguments.Append(td.arguments)
+				}
+				acc.toolCalls[found] = tc
+				ti += 1
+			}
+			self.choices[slot] = acc
+			ci += 1
+		}
+	}
+
+	fun FeedDataPayload(var self, payload: String) -> Bool ! LlmError {
+		let trimmed = TrimAsciiWsFast(payload)
+		if trimmed == "" {
+			return .Ok(false)
+		}
+		if trimmed == "[DONE]" {
+			self.done = true
+			return .Ok(true)
+		}
+		match self.FeedChunkJson(trimmed) {
+			.Ok(_) => .Ok(false)
+			.Err(e) => .Err(LlmError.Parse("chat chunk: " + e))
+		}
+	}
+
+	/// Processes a single `SseEvent`, returning `true` when `[DONE]` is received.
+	pub fun FeedSseEvent(var self, ev: SseEvent) -> Bool ! LlmError {
+		self.FeedDataPayload(ev.data)
+	}
+
+	/// Returns `true` if a `[DONE]` sentinel event has been observed.
+	pub fun IsDone(self) -> Bool {
+		self.done
+	}
+
+	/// Returns the accumulated text content of the first choice so far.
+	pub fun Content(self) -> String {
+		if self.choices.Len() == 0 {
+			return ""
+		}
+		self.choices[0].content.Build()
+	}
+
+	/// Returns the accumulated reasoning content of the first choice (e.g. DeepSeek R1).
+	pub fun ReasoningContent(self) -> String {
+		if self.choices.Len() == 0 {
+			return ""
+		}
+		self.choices[0].reasoning.Build()
+	}
+
+	/// Builds the final assembled `ChatResponse`.
+	pub fun Build(self) -> ChatResponse {
+		let outChoices: List[ChatChoice] = List[ChatChoice].WithCapacity(self.choices.Len())
+		var i = 0
+		for i < self.choices.Len() {
+			let acc = self.choices[i]
+			let tcCount = acc.toolCalls.Len()
+			let tcs: List[ToolCall] = if tcCount > 0 {
+				List[ToolCall].WithCapacity(tcCount)
+			} else {
+				[]
+			}
+			var j = 0
+			for j < tcCount {
+				let tc = acc.toolCalls[j]
+				tcs.Push(ToolCall{
+					id: tc.id
+					kind: tc.kind
+					function: ToolCallFunction{ name: tc.name; arguments: tc.arguments.Build() }
+				})
+				j += 1
+			}
+			let msg = ChatMessage{
+				role: acc.role
+				content: acc.content.Build()
+				name: ""
+				toolCalls: tcs
+				toolCallId: ""
+			}
+			outChoices.Push(ChatChoice{ index: acc.index; message: msg; finishReason: acc.finishReason })
+			i += 1
+		}
+		ChatResponse{
+			id: self.id
+			object: self.object
+			created: self.created
+			model: self.model
+			choices: outChoices
+			usage: self.usage
+		}
+	}
+}
+
+fun DispatchPendingStreamData(
+	var acc: StreamAccumulator,
+	var hasData: Bool,
+	var firstData: String,
+	extraData: List[String],
+) -> Bool ! LlmError {
+	if !hasData {
+		return .Ok(false)
+	}
+	let payload = if extraData.Len() == 0 {
+		firstData
+	} else {
+		var est: I64 = firstData.Len() + extraData.Len()
+		var k: I64 = 0
+		for k < extraData.Len() {
+			est += extraData[k].Len()
+			k += 1
+		}
+		let sb = StringBuilder.WithCapacity(est)
+		sb.Append(firstData)
+		var i: I64 = 0
+		for i < extraData.Len() {
+			sb.AppendByte(b'\n')
+			sb.Append(extraData[i])
+			i += 1
+		}
+		extraData.Clear()
+		sb.Build()
+	}
+	hasData = false
+	firstData = ""
+	acc.FeedDataPayload(payload)
+}
+
+fun ExtractSseDataLine(src: String, raw: Slice[U8], start: I64, end: I64) -> ?String {
+	let n = end - start
+	if n == 0 || raw[start] == b':' {
+		return .None
+	}
+	if n >= 5 && raw[start] == b'd' && raw[start + 1] == b'a' && raw[start + 2] == b't' &&
+			raw[start + 3] == b'a' && raw[start + 4] == b':' {
+		var valStart = start + 5
+		if valStart < end && raw[valStart] == b' ' {
+			valStart += 1
+		}
+		return .Some(src.Slice(valStart, end))
+	}
+	if n == 4 && raw[start] == b'd' && raw[start + 1] == b'a' && raw[start + 2] == b't' && raw[start + 3] == b'a' {
+		return .Some("")
+	}
+	.None
+}
+
+/// Parses an entire SSE response stream string and accumulates it into a `ChatResponse`.
+pub fun AccumulateStream(rawSse: String) -> ChatResponse ! LlmError {
+	var acc = StreamAccumulator.New()
+	let raw = rawSse.Bytes()
+	let n = raw.Len()
+	var pos: I64 = 0
+	if n >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+		pos = 3
+	}
+	var hasData = false
+	var firstData = ""
+	let extraData: List[String] = []
+	var lineStart = pos
+	for pos < n {
+		let b = raw[pos]
+		if b != b'\n' && b != b'\r' {
+			pos += 1
+			continue
+		}
+		if pos == lineStart {
+			if try DispatchPendingStreamData(var acc, var hasData, var firstData, extraData) {
+				return .Ok(acc.Build())
+			}
+		} else if let .Some(val) = ExtractSseDataLine(rawSse, raw, lineStart, pos) {
+			if !hasData {
+				hasData = true
+				firstData = val
+			} else {
+				extraData.Push(val)
+			}
+		}
+		if b == b'\r' && pos + 1 < n && raw[pos + 1] == b'\n' {
+			pos += 2
+		} else {
+			pos += 1
+		}
+		lineStart = pos
+	}
+	if lineStart < n {
+		if let .Some(val) = ExtractSseDataLine(rawSse, raw, lineStart, n) {
+			if !hasData {
+				hasData = true
+				firstData = val
+			} else {
+				extraData.Push(val)
+			}
+		}
+	}
+	_ = try DispatchPendingStreamData(var acc, var hasData, var firstData, extraData)
+	.Ok(acc.Build())
+}

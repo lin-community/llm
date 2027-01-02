@@ -7,350 +7,6 @@ import std.net
 import std.strings
 import std.time
 
-fun AsciiEqIgnoreCase(a: String, b: String) -> Bool {
-	let n = a.Len()
-	if b.Len() != n {
-		return false
-	}
-	var i = 0
-	for i < n {
-		var ca = a.ByteAt(i)
-		var cb = b.ByteAt(i)
-		if ca >= b'A' && ca <= b'Z' {
-			ca += 32
-		}
-		if cb >= b'A' && cb <= b'Z' {
-			cb += 32
-		}
-		if ca != cb {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-fun GetHeaderCI(hdrs: Map[String, String], name: String) -> ?String {
-	for k, v in hdrs {
-		if AsciiEqIgnoreCase(k, name) {
-			return .Some(v)
-		}
-	}
-	.None
-}
-
-fun IsChunkedTransfer(hdrs: Map[String, String]) -> Bool {
-	match GetHeaderCI(hdrs, "Transfer-Encoding") {
-		.Some(v) => v.ToAsciiLower().Contains("chunked")
-		.None => false
-	}
-}
-
-fun FindCrlf(s: String, start: I64) -> I64 {
-	var i = start
-	let limit = s.Len() - 1
-	for i < limit {
-		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-fun FindHeaderEnd(s: String) -> I64 {
-	var i = 0
-	let limit = s.Len() - 3
-	for i < limit {
-		if s.ByteAt(i) == b'\r' && s.ByteAt(i + 1) == b'\n' && s.ByteAt(i + 2) == b'\r' && s.ByteAt(i + 3) == b'\n' {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-fun ResolveMaxResponseBytes(limit: I64) -> I64 ! LlmError {
-	if limit < 0 {
-		return .Err(LlmError.InvalidConfig("maxResponseBytes must be >= 0"))
-	}
-	if limit == 0 {
-		return .Ok(DEFAULT_MAX_RESPONSE_BYTES)
-	}
-	.Ok(limit)
-}
-
-fun ParseContentLengthStrict(hdrs: Map[String, String]) -> ?I64 ! LlmError {
-	let raw = match GetHeaderCI(hdrs, "Content-Length") {
-		.Some(v) => v.Trim()
-		.None => return .Ok(.None)
-	}
-	if raw.Len() == 0 {
-		return .Err(LlmError.Parse("http: empty Content-Length header"))
-	}
-	var acc: I64 = 0
-	var i = 0
-	for i < raw.Len() {
-		let b = raw.ByteAt(i)
-		if b < b'0' || b > b'9' {
-			return .Err(LlmError.Parse("http: invalid Content-Length header: " + raw))
-		}
-		let d = (b - b'0') as I64
-		if acc > (9223372036854775807 - d) / 10 {
-			return .Err(LlmError.Parse("http: Content-Length integer overflow"))
-		}
-		acc = acc * 10 + d
-		i += 1
-	}
-	.Ok(.Some(acc))
-}
-
-fun ParseChunkSizeHex(line: String) -> I64 ! String {
-	// Strip optional chunk extensions (;...)
-	var end = line.Len()
-	var i = 0
-	for i < line.Len() {
-		if line.ByteAt(i) == b';' {
-			end = i
-			break
-		}
-		i += 1
-	}
-	let raw = line.Slice(0, end).Trim()
-	if raw.Len() == 0 {
-		return .Err("http: empty chunk size")
-	}
-	var acc: I64 = 0
-	var k = 0
-	for k < raw.Len() {
-		let d = HexDigitVal(raw.ByteAt(k))
-		if d < 0 {
-			return .Err("http: invalid hex chunk size: " + raw)
-		}
-		if acc > ((9223372036854775807 - d) >> 4) {
-			return .Err("http: chunk size integer overflow")
-		}
-		acc = (acc << 4) | d
-		k += 1
-	}
-	.Ok(acc)
-}
-
-struct ChunkedDecoder {
-	buf: String
-	done: Bool
-}
-
-def ChunkedDecoder {
-	/// Incremental RFC 9112 `Transfer-Encoding: chunked` body decoder.
-
-	fun New() -> ChunkedDecoder {
-		ChunkedDecoder{ buf: ""; done: false }
-	}
-
-	fun Feed(var self, data: String) -> String ! String {
-		if self.done {
-			return .Ok("")
-		}
-		if data.Len() > 0 {
-			self.buf = self.buf + data
-		}
-		let sb = StringBuilder.New()
-		for !self.done {
-			let lineEnd = FindCrlf(self.buf, 0)
-			if lineEnd < 0 {
-				break
-			}
-			let sizeLine = self.buf.Slice(0, lineEnd)
-			let chunkSize = try ParseChunkSizeHex(sizeLine)
-			if chunkSize == 0 {
-				// Need trailing CRLF after 0-length chunk (or trailers + CRLF)
-				let afterZero = lineEnd + 2
-				if afterZero + 2 <= self.buf.Len() && self.buf.ByteAt(afterZero) == b'\r' &&
-						self.buf.ByteAt(afterZero + 1) == b'\n' {
-					self.buf = self.buf.Slice(afterZero + 2, self.buf.Len())
-					self.done = true
-					break
-				}
-				let trailerEnd = FindHeaderEnd(self.buf.Slice(lineEnd, self.buf.Len()))
-				if trailerEnd >= 0 {
-					self.buf = self.buf.Slice(lineEnd + trailerEnd + 4, self.buf.Len())
-					self.done = true
-					break
-				}
-				break
-			}
-			let dataStart = lineEnd + 2
-			let dataEnd = dataStart + chunkSize
-			if dataEnd + 2 > self.buf.Len() {
-				break
-			}
-			if self.buf.ByteAt(dataEnd) != b'\r' || self.buf.ByteAt(dataEnd + 1) != b'\n' {
-				return .Err("http: missing CRLF after chunk payload")
-			}
-			sb.Append(self.buf.Slice(dataStart, dataEnd))
-			self.buf = self.buf.Slice(dataEnd + 2, self.buf.Len())
-		}
-		.Ok(sb.Build())
-	}
-}
-
-/// Decodes a complete HTTP/1.1 `Transfer-Encoding: chunked` body payload.
-pub fun DecodeChunkedBody(raw: String) -> String ! String {
-	var dec = ChunkedDecoder.New()
-	let out = try dec.Feed(raw)
-	if !dec.done {
-		return .Err("http: truncated chunked body")
-	}
-	.Ok(out)
-}
-
-fun FormatHttp11Wire(spec: HttpRequestSpec, u: http.ParsedUrl) -> String {
-	let sb = StringBuilder.New()
-	sb.Append(spec.method)
-	sb.Append(" ")
-	sb.Append(u.path)
-	sb.Append(" HTTP/1.1\r\nHost: ")
-	sb.Append(u.host)
-	let defaultPort = if u.scheme == "https" { 443 } else { 80 }
-	if u.port as I64 != defaultPort {
-		sb.Append(":")
-		sb.AppendI64(u.port as I64)
-	}
-	sb.Append("\r\n")
-	for k, v in spec.headers {
-		if AsciiEqIgnoreCase(k, "Host") || AsciiEqIgnoreCase(k, "Content-Length") ||
-				AsciiEqIgnoreCase(k, "Connection") {
-			continue
-		}
-		sb.Append(k)
-		sb.Append(": ")
-		sb.Append(v)
-		sb.Append("\r\n")
-	}
-	if spec.body.Len() > 0 || spec.method == "POST" || spec.method == "PUT" || spec.method == "PATCH" {
-		sb.Append("Content-Length: ")
-		sb.AppendI64(spec.body.Len())
-		sb.Append("\r\n")
-	}
-	sb.Append("Connection: close\r\n\r\n")
-	sb.Append(spec.body)
-	sb.Build()
-}
-
-fun RecvTcpChunk(var conn: net.TcpStream, max: I64) -> String ! String {
-	let buf: List[U8] = []
-	match conn.Read(buf, max) {
-		.Ok(_) => .Ok(String.FromBytes(buf[0..buf.Len()]))
-		.Err(e) => .Err(e.ToString())
-	}
-}
-
-fun SendAllTcp(var conn: net.TcpStream, data: String) -> Unit ! String {
-	let bytes = data.Bytes()
-	var offset = 0
-	for offset < bytes.Len() {
-		let sent = match conn.Write(bytes[offset..bytes.Len()]) {
-			.Ok(n) => n
-			.Err(e) => return .Err(e.ToString())
-		}
-		if sent <= 0 {
-			return .Err("tcp send wrote 0 bytes")
-		}
-		offset += sent
-	}
-	.Ok(.())
-}
-
-fun ParseHttpResponseHead(headRaw: String) -> http.Response ! String {
-	let lines = headRaw.Split("\r\n")
-	if lines.Len() == 0 {
-		return .Err("empty response status line")
-	}
-	let statusLine = lines[0].Trim()
-	if !statusLine.StartsWith("HTTP/") {
-		return .Err("invalid HTTP status line: " + statusLine)
-	}
-	let sp1 = match statusLine.IndexOf(" ") {
-		.Some(idx) => idx
-		.None => return .Err("missing status code in status line")
-	}
-	let afterVer = statusLine.Slice(sp1 + 1, statusLine.Len()).TrimLeft()
-	var codeStr = afterVer
-	var statusText = ""
-	if let .Some(sp2) = afterVer.IndexOf(" ") {
-		codeStr = afterVer.Slice(0, sp2)
-		statusText = afterVer.Slice(sp2 + 1, afterVer.Len()).Trim()
-	}
-	let status = match I64.Parse(codeStr) {
-		.Some(code) => code
-		.None => return .Err("invalid HTTP status code: " + codeStr)
-	}
-	if status < 100 || status > 599 {
-		return .Err("HTTP status code out of range: " + codeStr)
-	}
-	let hdrs: Map[String, String] = [:]
-	var seenCl = false
-	var firstCl = ""
-	var i = 1
-	for i < lines.Len() {
-		let line = lines[i]
-		if line.Len() == 0 {
-			i += 1
-			continue
-		}
-		if let .Some(colon) = line.IndexOf(":") {
-			let k = line.Slice(0, colon).Trim()
-			let v = line.Slice(colon + 1, line.Len()).Trim()
-			if k.Len() > 0 {
-				if AsciiEqIgnoreCase(k, "Content-Length") {
-					if seenCl && v != firstCl {
-						return .Err("conflicting duplicate Content-Length headers")
-					}
-					seenCl = true
-					firstCl = v
-				}
-				hdrs.Set(k, v)
-			}
-		}
-		i += 1
-	}
-	.Ok(http.Response{
-		status: status
-		statusText: statusText
-		headers: hdrs
-		body: ""
-	})
-}
-
-fun ReadHttpHead(var conn: net.TcpStream) -> struct(http.Response, String) ! LlmError {
-	var raw = ""
-	for {
-		let sep = FindHeaderEnd(raw)
-		if sep >= 0 {
-			let headRaw = raw.Slice(0, sep)
-			let leftover = raw.Slice(sep + 4, raw.Len())
-			let resp = match ParseHttpResponseHead(headRaw) {
-				.Ok(r) => r
-				.Err(e) => return .Err(LlmError.Parse("http response header: " + e))
-			}
-			return .Ok(.(resp, leftover))
-		}
-		let chunk = match RecvTcpChunk(var conn, 4096) {
-			.Ok(c) => c
-			.Err(e) => return .Err(LlmError.Transport("http recv failed: " + e))
-		}
-		if chunk.Len() == 0 {
-			return .Err(LlmError.Parse("http: connection closed before response headers completed"))
-		}
-		raw = raw + chunk
-		if raw.Len() > 65536 {
-			return .Err(LlmError.Parse("http: response headers exceed 64 KiB"))
-		}
-	}
-	.Err(LlmError.Parse("http: failed to read response headers"))
-}
-
 fun ReadHttpBodyComplete(
 	var conn: net.TcpStream,
 	resp: http.Response,
@@ -449,8 +105,7 @@ fun ReadHttpBodyComplete(
 	.Ok(body.Build())
 }
 
-fun ExecutePlainHttp(spec: HttpRequestSpec, u: http.ParsedUrl) -> http.Response ! LlmError {
-	let maxBytes = try ResolveMaxResponseBytes(spec.maxResponseBytes)
+fun ConnectPlainTcp(u: http.ParsedUrl, timeoutMs: I64) -> net.TcpStream ! LlmError {
 	let addrs = match net.Resolve(u.host) {
 		.Ok(list) => list
 		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
@@ -462,12 +117,18 @@ fun ExecutePlainHttp(spec: HttpRequestSpec, u: http.ParsedUrl) -> http.Response 
 		.Ok(c) => c
 		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e.ToString()))
 	}
+	if timeoutMs > 0 {
+		conn.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+		conn.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
+	}
+	.Ok(conn)
+}
+
+fun ExecutePlainHttp(spec: HttpRequestSpec, u: http.ParsedUrl) -> http.Response ! LlmError {
+	let maxBytes = try ResolveMaxResponseBytes(spec.maxResponseBytes)
+	var conn = try ConnectPlainTcp(u, spec.timeoutMs)
 	defer {
 		conn.Close()
-	}
-	if spec.timeoutMs > 0 {
-		conn.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
-		conn.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
 	}
 	let wire = FormatHttp11Wire(spec, u)
 	if let .Err(e) = SendAllTcp(var conn, wire) {
@@ -505,6 +166,104 @@ fun FeedSseAndInvoke(
 	.Ok(false)
 }
 
+fun StreamPlainHttpChunked(
+	var conn: net.TcpStream,
+	leftover: String,
+	maxBytes: I64,
+	bufCap: I64,
+	var parser: SseParser,
+	var acc: StreamAccumulator,
+	onChunk: (ChatChunk) -> Unit,
+) -> Bool ! LlmError {
+	var dec = ChunkedDecoder.New()
+	let first = match dec.Feed(leftover) {
+		.Ok(s) => s
+		.Err(e) => return .Err(LlmError.Parse(e))
+	}
+	if first.Len() > maxBytes || dec.buf.Len() > bufCap {
+		return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
+	}
+	var totalStreamBytes = first.Len()
+	if first.Len() > 0 && try FeedSseAndInvoke(var parser, var acc, first, onChunk) {
+		return .Ok(true)
+	}
+	for !dec.done {
+		let rawChunk = match RecvTcpChunk(var conn, 4096) {
+			.Ok(c) => c
+			.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
+		}
+		if rawChunk.Len() == 0 {
+			return .Err(LlmError.Transport("http stream: unexpected EOF in chunked SSE stream"))
+		}
+		if dec.buf.Len() > bufCap - rawChunk.Len() {
+			return .Err(LlmError.Parse("http stream: chunked buffer exceeds maxResponseBytes"))
+		}
+		let decoded = match dec.Feed(rawChunk) {
+			.Ok(s) => s
+			.Err(e) => return .Err(LlmError.Parse(e))
+		}
+		if decoded.Len() > maxBytes - totalStreamBytes {
+			return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
+		}
+		totalStreamBytes += decoded.Len()
+		if decoded.Len() > 0 && try FeedSseAndInvoke(var parser, var acc, decoded, onChunk) {
+			return .Ok(true)
+		}
+	}
+	.Ok(false)
+}
+
+fun StreamPlainHttpLinear(
+	var conn: net.TcpStream,
+	headers: Map[String, String],
+	leftover: String,
+	maxBytes: I64,
+	var parser: SseParser,
+	var acc: StreamAccumulator,
+	onChunk: (ChatChunk) -> Unit,
+) -> Bool ! LlmError {
+	let hasCl = try ParseContentLengthStrict(headers)
+	if let .Some(need) = hasCl {
+		if need > maxBytes {
+			return .Err(LlmError.Parse("http stream: Content-Length exceeds maxResponseBytes"))
+		}
+	}
+	if leftover.Len() > maxBytes {
+		return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
+	}
+	var readBytes = leftover.Len()
+	if leftover.Len() > 0 && try FeedSseAndInvoke(var parser, var acc, leftover, onChunk) {
+		return .Ok(true)
+	}
+	for {
+		if let .Some(need) = hasCl {
+			if readBytes >= need {
+				break
+			}
+		}
+		let rawChunk = match RecvTcpChunk(var conn, 4096) {
+			.Ok(c) => c
+			.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
+		}
+		if rawChunk.Len() == 0 {
+			if let .Some(need) = hasCl {
+				if readBytes < need {
+					return .Err(LlmError.Transport("http stream: truncated SSE stream (unexpected EOF before Content-Length)"))
+				}
+			}
+			break
+		}
+		if rawChunk.Len() > maxBytes - readBytes {
+			return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
+		}
+		readBytes += rawChunk.Len()
+		if try FeedSseAndInvoke(var parser, var acc, rawChunk, onChunk) {
+			return .Ok(true)
+		}
+	}
+	.Ok(false)
+}
+
 fun ExecutePlainHttpStream(
 	spec: HttpRequestSpec,
 	u: http.ParsedUrl,
@@ -516,23 +275,9 @@ fun ExecutePlainHttpStream(
 	} else {
 		maxBytes + 4096
 	}
-	let addrs = match net.Resolve(u.host) {
-		.Ok(list) => list
-		.Err(e) => return .Err(LlmError.Transport("dns resolve failed: " + e.ToString()))
-	}
-	if addrs.Len() == 0 {
-		return .Err(LlmError.Transport("dns resolve failed: no addresses returned"))
-	}
-	var conn = match net.TcpStream.Connect(net.SocketAddr.New(addrs[0], u.port)) {
-		.Ok(c) => c
-		.Err(e) => return .Err(LlmError.Transport("tcp connect failed: " + e.ToString()))
-	}
+	var conn = try ConnectPlainTcp(u, spec.timeoutMs)
 	defer {
 		conn.Close()
-	}
-	if spec.timeoutMs > 0 {
-		conn.SetReadTimeout(time.Duration.FromMillis(spec.timeoutMs))
-		conn.SetWriteTimeout(time.Duration.FromMillis(spec.timeoutMs))
 	}
 	let wire = FormatHttp11Wire(spec, u)
 	if let .Err(e) = SendAllTcp(var conn, wire) {
@@ -548,89 +293,13 @@ fun ExecutePlainHttpStream(
 
 	var parser = SseParser.New()
 	var acc = StreamAccumulator.New()
-	var totalStreamBytes: I64 = 0
-	if IsChunkedTransfer(resp.headers) {
-		var dec = ChunkedDecoder.New()
-		let first = match dec.Feed(leftover) {
-			.Ok(s) => s
-			.Err(e) => return .Err(LlmError.Parse(e))
-		}
-		if first.Len() > maxBytes || dec.buf.Len() > bufCap {
-			return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
-		}
-		totalStreamBytes += first.Len()
-		if first.Len() > 0 {
-			if try FeedSseAndInvoke(var parser, var acc, first, onChunk) {
-				return .Ok(acc.Build())
-			}
-		}
-		for !dec.done {
-			let rawChunk = match RecvTcpChunk(var conn, 4096) {
-				.Ok(c) => c
-				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
-			}
-			if rawChunk.Len() == 0 {
-				return .Err(LlmError.Transport("http stream: unexpected EOF in chunked SSE stream"))
-			}
-			if dec.buf.Len() > bufCap - rawChunk.Len() {
-				return .Err(LlmError.Parse("http stream: chunked buffer exceeds maxResponseBytes"))
-			}
-			let decoded = match dec.Feed(rawChunk) {
-				.Ok(s) => s
-				.Err(e) => return .Err(LlmError.Parse(e))
-			}
-			if decoded.Len() > maxBytes - totalStreamBytes {
-				return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
-			}
-			totalStreamBytes += decoded.Len()
-			if decoded.Len() > 0 {
-				if try FeedSseAndInvoke(var parser, var acc, decoded, onChunk) {
-					return .Ok(acc.Build())
-				}
-			}
-		}
+	let done = if IsChunkedTransfer(resp.headers) {
+		try StreamPlainHttpChunked(var conn, leftover, maxBytes, bufCap, var parser, var acc, onChunk)
 	} else {
-		let hasCl = try ParseContentLengthStrict(resp.headers)
-		if let .Some(need) = hasCl {
-			if need > maxBytes {
-				return .Err(LlmError.Parse("http stream: Content-Length exceeds maxResponseBytes"))
-			}
-		}
-		if leftover.Len() > maxBytes {
-			return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
-		}
-		var readBytes = leftover.Len()
-		if leftover.Len() > 0 {
-			if try FeedSseAndInvoke(var parser, var acc, leftover, onChunk) {
-				return .Ok(acc.Build())
-			}
-		}
-		for {
-			if let .Some(need) = hasCl {
-				if readBytes >= need {
-					break
-				}
-			}
-			let rawChunk = match RecvTcpChunk(var conn, 4096) {
-				.Ok(c) => c
-				.Err(e) => return .Err(LlmError.Transport("http stream recv failed: " + e))
-			}
-			if rawChunk.Len() == 0 {
-				if let .Some(need) = hasCl {
-					if readBytes < need {
-						return .Err(LlmError.Transport("http stream: truncated SSE stream (unexpected EOF before Content-Length)"))
-					}
-				}
-				break
-			}
-			if rawChunk.Len() > maxBytes - readBytes {
-				return .Err(LlmError.Parse("http stream: SSE response exceeds maxResponseBytes"))
-			}
-			readBytes += rawChunk.Len()
-			if try FeedSseAndInvoke(var parser, var acc, rawChunk, onChunk) {
-				return .Ok(acc.Build())
-			}
-		}
+		try StreamPlainHttpLinear(var conn, resp.headers, leftover, maxBytes, var parser, var acc, onChunk)
+	}
+	if done {
+		return .Ok(acc.Build())
 	}
 
 	let tail = parser.Finish()
@@ -666,7 +335,6 @@ def Client {
 	}
 
 	/// Sends a non-streaming `POST /chat/completions` request and decodes the `ChatResponse`.
-
 	pub fun Chat(self, req: ChatRequest) -> ChatResponse ! LlmError {
 		if req.model.Trim() == "" {
 			return .Err(LlmError.InvalidConfig("chat request: model must not be empty"))
@@ -683,7 +351,6 @@ def Client {
 
 	/// Sends a streaming `POST /chat/completions` request (`"stream": true`), invoking `onChunk`
 	/// for each parsed `ChatChunk` and returning the accumulated `ChatResponse`.
-
 	pub fun ChatStream(self, req: ChatRequest, onChunk: (ChatChunk) -> Unit) -> ChatResponse ! LlmError {
 		if req.model.Trim() == "" {
 			return .Err(LlmError.InvalidConfig("chat request: model must not be empty"))
@@ -702,7 +369,6 @@ def Client {
 	}
 
 	/// Sends a `POST /embeddings` request and decodes the `EmbeddingResponse`.
-
 	pub fun Embeddings(self, req: EmbeddingRequest) -> EmbeddingResponse ! LlmError {
 		if req.model.Trim() == "" {
 			return .Err(LlmError.InvalidConfig("embedding request: model must not be empty"))
@@ -716,7 +382,6 @@ def Client {
 	}
 
 	/// Sends a `GET /models` request and decodes the `ListModelsResponse`.
-
 	pub fun ListModels(self) -> ListModelsResponse ! LlmError {
 		let spec = self.BuildListModelsHttpRequest()
 		let resp = try self.DoRequest(spec)

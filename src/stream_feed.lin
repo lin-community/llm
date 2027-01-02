@@ -1,0 +1,319 @@
+//! Zero-DOM direct chunk JSON feed into `StreamAccumulator`.
+
+import std.strings
+
+fun MergeToolCallDeltaItem(var p: JParser, var choiceAcc: ChoiceAcc, defaultIdx: I64) -> Unit ! String {
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	var idx = defaultIdx
+	var id = ""
+	var kind = ""
+	var name = ""
+	var args = ""
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+	} else {
+		for {
+			p.SkipWs()
+			let k = try p.ParseString()
+			try p.ExpectColon()
+			if k == "index" {
+				idx = try p.ParseNumberI64OrSkip(defaultIdx)
+			} else if k == "id" {
+				id = try p.ParseStrField("")
+			} else if k == "type" {
+				kind = try p.ParseStrField("")
+			} else if k == "function" {
+				let pair = try StreamDecodeToolCallDeltaFunction(var p)
+				name = pair.0
+				args = pair.1
+			} else {
+				try p.SkipValue()
+			}
+			if try p.StepObjectSep() {
+				break
+			}
+		}
+	}
+	var found = -1
+	var k = 0
+	for k < choiceAcc.toolCalls.Len() {
+		if choiceAcc.toolCalls[k].index == idx {
+			found = k
+			break
+		}
+		k += 1
+	}
+	if found < 0 {
+		found = choiceAcc.toolCalls.Len()
+		choiceAcc.toolCalls.Push(ToolCallAcc{
+			index: idx
+			id: ""
+			kind: "function"
+			name: ""
+			arguments: StringBuilder.New()
+		})
+	}
+	var tc = choiceAcc.toolCalls[found]
+	if id != "" {
+		tc.id = id
+	}
+	if kind != "" {
+		tc.kind = kind
+	}
+	if name != "" {
+		tc.name = if tc.name == "" { name } else { tc.name + name }
+	}
+	if args != "" {
+		tc.arguments.Append(args)
+	}
+	choiceAcc.toolCalls[found] = tc
+	.Ok(.())
+}
+
+fun MergeToolCallDeltasIntoAcc(var p: JParser, var choiceAcc: ChoiceAcc) -> Unit ! String {
+	p.SkipWs()
+	if p.pos >= p.n || p.raw[p.pos] != b'[' {
+		try p.SkipValue()
+		return .Ok(.())
+	}
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b']' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(.())
+	}
+	var ti = 0
+	for {
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b'{' {
+			try p.SkipValue()
+		} else {
+			try MergeToolCallDeltaItem(var p, var choiceAcc, ti)
+		}
+		ti += 1
+		if try p.StepArraySep() {
+			return .Ok(.())
+		}
+	}
+	.Err("json: unterminated array")
+}
+
+def StreamAccumulator {
+	fun FeedDeltaIntoAcc(
+		var self,
+		var p: JParser,
+		idx: I64,
+		var slot: I64,
+		var role: String,
+		var content: String,
+		var reasoning: String,
+	) -> Unit ! String {
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b'{' {
+			try p.SkipValue()
+			return .Ok(.())
+		}
+		if p.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		p.depth += 1
+		p.pos += 1
+		p.SkipWs()
+		if p.pos < p.n && p.raw[p.pos] == b'}' {
+			p.pos += 1
+			p.depth -= 1
+			return .Ok(.())
+		}
+		for {
+			p.SkipWs()
+			let dk = try p.ParseString()
+			try p.ExpectColon()
+			if dk == "role" {
+				role = try p.ParseStrField("")
+			} else if dk == "content" {
+				content = try p.ParseStrField("")
+			} else if dk == "reasoning_content" {
+				reasoning = try p.ParseStrField("")
+			} else if dk == "tool_calls" {
+				if slot < 0 {
+					slot = self.FindOrCreateChoice(idx)
+				}
+				var cAcc = self.choices[slot]
+				try MergeToolCallDeltasIntoAcc(var p, var cAcc)
+				self.choices[slot] = cAcc
+			} else {
+				try p.SkipValue()
+			}
+			if try p.StepObjectSep() {
+				return .Ok(.())
+			}
+		}
+		.Err("json: unterminated object")
+	}
+
+	fun FeedChoiceObjectIntoAcc(var self, var p: JParser, defaultIdx: I64) -> Unit ! String {
+		if p.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		p.depth += 1
+		p.pos += 1
+		var idx = defaultIdx
+		var slot: I64 = -1
+		var finishReason = ""
+		var role = ""
+		var content = ""
+		var reasoning = ""
+		p.SkipWs()
+		if p.pos < p.n && p.raw[p.pos] == b'}' {
+			p.pos += 1
+			p.depth -= 1
+			_ = self.FindOrCreateChoice(idx)
+			return .Ok(.())
+		}
+		for {
+			p.SkipWs()
+			let ck = try p.ParseString()
+			try p.ExpectColon()
+			if ck == "index" {
+				idx = try p.ParseNumberI64OrSkip(defaultIdx)
+			} else if ck == "finish_reason" {
+				finishReason = try p.ParseStrField("")
+			} else if ck == "delta" {
+				try self.FeedDeltaIntoAcc(var p, idx, var slot, var role, var content, var reasoning)
+			} else {
+				try p.SkipValue()
+			}
+			if try p.StepObjectSep() {
+				break
+			}
+		}
+		if slot < 0 {
+			slot = self.FindOrCreateChoice(idx)
+		}
+		var cAcc = self.choices[slot]
+		if role != "" {
+			cAcc.role = role
+		}
+		if content != "" {
+			cAcc.content.Append(content)
+		}
+		if reasoning != "" {
+			cAcc.reasoning.Append(reasoning)
+		}
+		if finishReason != "" {
+			cAcc.finishReason = finishReason
+		}
+		self.choices[slot] = cAcc
+		.Ok(.())
+	}
+
+	fun FeedChoicesIntoAcc(var self, var p: JParser) -> Unit ! String {
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b'[' {
+			try p.SkipValue()
+			return .Ok(.())
+		}
+		if p.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		p.depth += 1
+		p.pos += 1
+		p.SkipWs()
+		if p.pos < p.n && p.raw[p.pos] == b']' {
+			p.pos += 1
+			p.depth -= 1
+			return .Ok(.())
+		}
+		var ci = 0
+		for {
+			p.SkipWs()
+			if p.pos >= p.n || p.raw[p.pos] != b'{' {
+				try p.SkipValue()
+			} else {
+				try self.FeedChoiceObjectIntoAcc(var p, ci)
+			}
+			ci += 1
+			if try p.StepArraySep() {
+				return .Ok(.())
+			}
+		}
+		.Err("json: unterminated array")
+	}
+
+	fun FeedChunkJson(var self, data: String) -> Unit ! String {
+		var p = JParser.New(data)
+		p.SkipWs()
+		if p.pos >= p.n {
+			return .Err("json: unexpected end of input")
+		}
+		if p.raw[p.pos] != b'{' {
+			try p.SkipValue()
+			p.SkipWs()
+			if p.pos != p.n {
+				return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
+			}
+			return .Err("expected JSON object")
+		}
+		p.depth = 1
+		p.pos += 1
+		p.SkipWs()
+		if p.pos < p.n && p.raw[p.pos] == b'}' {
+			p.pos += 1
+			p.depth = 0
+		} else {
+			for {
+				p.SkipWs()
+				let k = try p.ParseString()
+				try p.ExpectColon()
+				if k == "id" {
+					let id = try p.ParseStrField("")
+					if id != "" {
+						self.id = id
+					}
+				} else if k == "object" {
+					try p.SkipValue()
+				} else if k == "created" {
+					let created = try p.ParseNumberI64OrSkip(0)
+					if created != 0 {
+						self.created = created
+					}
+				} else if k == "model" {
+					let model = try p.ParseStrField("")
+					if model != "" {
+						self.model = model
+					}
+				} else if k == "usage" {
+					p.SkipWs()
+					if p.pos < p.n && p.raw[p.pos] == b'n' {
+						try p.SkipValue()
+					} else {
+						self.usage = try StreamDecodeUsage(var p)
+					}
+				} else if k == "choices" {
+					try self.FeedChoicesIntoAcc(var p)
+				} else {
+					try p.SkipValue()
+				}
+				if try p.StepObjectSep() {
+					break
+				}
+			}
+		}
+		p.SkipWs()
+		if p.pos != p.n {
+			return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
+		}
+		.Ok(.())
+	}
+}

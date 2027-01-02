@@ -36,7 +36,7 @@ Works out of the box with **OpenAI**, **Anthropic (Claude Messages API)**, **Goo
 
 ```toml
 [dependencies]
-"lin-community/llm" = "0.1.6"
+"lin-community/llm" = "0.1.8"
 ```
 
 ```bash
@@ -173,21 +173,22 @@ pub fun ParseRecordedSse(rawSse: String) -> llm.ChatResponse ! llm.LlmError {
 
 ## Benchmarks
 
-Measured with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (`Lin 0.22.0-rc.1`, 100% safe pure Lin / zero `unsafe`):
+Measured with `lin bench --opt speed --time 200ms --samples 5 .` on `aarch64-macos` (`Lin 0.22.0`, 100% safe pure Lin / zero `unsafe`):
 
-| Benchmark | `0.1.5` Baseline | `0.1.6` Optimized | Speedup | Throughput | B/op | allocs/op |
+| Benchmark | `0.1.7` Baseline | `0.1.8` Optimized | Delta | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchSseEventParsing` | `1.6 us` (`340.1 MB/s`) | `1.5 us` | `1.07x` | `379.1 MB/s` | `465 B` | `5` |
-| `BenchSseStreamAccumulate` | `42.4 us` (`14.7 KB / 287a`) | `11.9 us` | `3.56x` | `83.0 MB/s` | `2.6 KB` | `23` |
-| `BenchChatRequestEncode` | `5.0 us` (`2.0 KB / 7a`) | `1.7 us` | `2.94x` | `383.4 MB/s` | `2.3 KB` | `3` |
-| `BenchChatResponseDecode` | `14.5 us` (`4.5 KB / 105a`) | `3.7 us` | `3.92x` | `100.7 MB/s` | `444 B` | `8` |
+| `BenchSseEventParsing` | `1.7 us` (`468 B / 5a`) | `1.4 us` | `-20.3%` | `412.7 MB/s` | `400 B` | `4` |
+| `BenchSseStreamAccumulate` | `13.2 us` (`2.6 KB / 23a`) | `11.2 us` | `-15.5%` | `88.2 MB/s` | `1.3 KB` | `19` |
+| `BenchChatRequestEncode` | `1.9 us` (`2.3 KB / 3a`) | `1.6 us` | `-14.1%` | `413.7 MB/s` | `1.0 KB` | `2` |
+| `BenchChatResponseDecode` | `4.0 us` (`429 B / 8a`) | `3.8 us` | `-5.2%` | `98.2 MB/s` | `455 B` | `8` |
 
 ## Development & Verification
 
 ```bash
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed -v .
 ```
 
 ## License

@@ -1,0 +1,295 @@
+//! Zero-DOM streaming JSON field readers and strict value skippers on `JParser`.
+
+def JParser {
+	@Inline
+	fun ExpectColon(var self) -> Unit ! String {
+		self.SkipWs()
+		if self.pos >= self.n || self.raw[self.pos] != b':' {
+			return .Err("json: expected ':' after object key at byte " + self.pos.ToString())
+		}
+		self.pos += 1
+		.Ok(.())
+	}
+
+	/// Advances past `,` (returning `false`) or `}` (decrementing `depth` and returning `true`).
+	@Inline
+	fun StepObjectSep(var self) -> Bool ! String {
+		self.SkipWs()
+		if self.pos >= self.n {
+			return .Err("json: unterminated object")
+		}
+		let sep = self.raw[self.pos]
+		if sep == b',' {
+			self.pos += 1
+			return .Ok(false)
+		}
+		if sep == b'}' {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(true)
+		}
+		.Err("json: expected ',' or '}' in object at byte " + self.pos.ToString())
+	}
+
+	/// Advances past `,` (returning `false`) or `]` (decrementing `depth` and returning `true`).
+	@Inline
+	fun StepArraySep(var self) -> Bool ! String {
+		self.SkipWs()
+		if self.pos >= self.n {
+			return .Err("json: unterminated array")
+		}
+		let sep = self.raw[self.pos]
+		if sep == b',' {
+			self.pos += 1
+			return .Ok(false)
+		}
+		if sep == b']' {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(true)
+		}
+		.Err("json: expected ',' or ']' in array at byte " + self.pos.ToString())
+	}
+
+	/// Strictly validates and skips a JSON string without allocating.
+	fun SkipString(var self) -> Unit ! String {
+		var p = self.pos
+		let n = self.n
+		let raw = self.raw
+		if p >= n || raw[p] != b'"' {
+			return .Err("json: expected '\"' at byte " + p.ToString())
+		}
+		p += 1
+		for p < n {
+			let b = raw[p]
+			if b > b'\\' {
+				p += 1
+				continue
+			}
+			if b == b'"' {
+				self.pos = p + 1
+				return .Ok(.())
+			}
+			if b < 0x20u8 {
+				return .Err("json: unescaped control character in string at byte " + p.ToString())
+			}
+			if b != b'\\' {
+				p += 1
+				continue
+			}
+			p += 1
+			if p >= n {
+				return .Err("json: unterminated escape sequence")
+			}
+			let esc = raw[p]
+			p += 1
+			if esc == b'"' || esc == b'\\' || esc == b'/' || esc == b'b' || esc == b'f' ||
+					esc == b'n' || esc == b'r' || esc == b't' {
+				continue
+			}
+			if esc == b'u' {
+				self.pos = p
+				_ = try self.ParseHex4()
+				p = self.pos
+			} else {
+				return .Err("json: invalid escape character at byte " + (p - 1).ToString())
+			}
+		}
+		.Err("json: unterminated string literal")
+	}
+
+	fun SkipArray(var self) -> Unit ! String {
+		if self.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		self.depth += 1
+		self.pos += 1
+		self.SkipWs()
+		if self.pos < self.n && self.raw[self.pos] == b']' {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(.())
+		}
+		for {
+			try self.SkipValue()
+			if try self.StepArraySep() {
+				return .Ok(.())
+			}
+		}
+		.Err("json: unterminated array")
+	}
+
+	fun SkipObject(var self) -> Unit ! String {
+		if self.depth >= MAX_JSON_DEPTH {
+			return .Err("json: maximum nesting depth exceeded")
+		}
+		self.depth += 1
+		self.pos += 1
+		self.SkipWs()
+		if self.pos < self.n && self.raw[self.pos] == b'}' {
+			self.pos += 1
+			self.depth -= 1
+			return .Ok(.())
+		}
+		for {
+			self.SkipWs()
+			try self.SkipString()
+			try self.ExpectColon()
+			try self.SkipValue()
+			if try self.StepObjectSep() {
+				return .Ok(.())
+			}
+		}
+		.Err("json: unterminated object")
+	}
+
+	/// Strictly validates and skips any JSON value without allocating a `JVal` DOM node.
+	fun SkipValue(var self) -> Unit ! String {
+		self.SkipWs()
+		if self.pos >= self.n {
+			return .Err("json: unexpected end of input")
+		}
+		let b = self.raw[self.pos]
+		if b == b'"' {
+			return self.SkipString()
+		}
+		if b == b'n' {
+			let p = self.pos
+			let raw = self.raw
+			if p + 4 <= self.n && raw[p + 1] == b'u' && raw[p + 2] == b'l' && raw[p + 3] == b'l' {
+				self.pos = p + 4
+				return .Ok(.())
+			}
+			return .Err("json: invalid literal at byte " + p.ToString())
+		}
+		if b == b't' {
+			let p = self.pos
+			let raw = self.raw
+			if p + 4 <= self.n && raw[p + 1] == b'r' && raw[p + 2] == b'u' && raw[p + 3] == b'e' {
+				self.pos = p + 4
+				return .Ok(.())
+			}
+			return .Err("json: invalid boolean literal at byte " + p.ToString())
+		}
+		if b == b'f' {
+			let p = self.pos
+			let raw = self.raw
+			if p + 5 <= self.n && raw[p + 1] == b'a' && raw[p + 2] == b'l' &&
+					raw[p + 3] == b's' && raw[p + 4] == b'e' {
+				self.pos = p + 5
+				return .Ok(.())
+			}
+			return .Err("json: invalid boolean literal at byte " + p.ToString())
+		}
+		if b == b'-' || (b >= b'0' && b <= b'9') {
+			_ = try self.ParseNumberI64OrSkip(0)
+			return .Ok(.())
+		}
+		if b == b'[' {
+			return self.SkipArray()
+		}
+		if b == b'{' {
+			return self.SkipObject()
+		}
+		.Err("json: unexpected character at byte " + self.pos.ToString())
+	}
+
+	/// Reads a string value or skips any non-string value (returning `fallback`).
+	fun ParseStrField(var self, fallback: String) -> String ! String {
+		self.SkipWs()
+		if self.pos < self.n && self.raw[self.pos] == b'"' {
+			return self.ParseString()
+		}
+		try self.SkipValue()
+		.Ok(fallback)
+	}
+
+	/// Reads a numeric value as `I64` (strictly validating number syntax), or skips non-numbers (returning `fallback`).
+	fun ParseNumberI64OrSkip(var self, fallback: I64) -> I64 ! String {
+		self.SkipWs()
+		if self.pos >= self.n {
+			return .Err("json: unexpected end of input")
+		}
+		let b0 = self.raw[self.pos]
+		if b0 != b'-' && (b0 < b'0' || b0 > b'9') {
+			try self.SkipValue()
+			return .Ok(fallback)
+		}
+		let start = self.pos
+		var p = start
+		let n = self.n
+		let raw = self.raw
+		var neg = false
+		if raw[p] == b'-' {
+			neg = true
+			p += 1
+		}
+		if p >= n {
+			return .Err("json: incomplete number at byte " + start.ToString())
+		}
+		var intAcc: I64 = 0
+		var digits: I64 = 0
+		let first = raw[p]
+		if first == b'0' {
+			p += 1
+			digits = 1
+			if p < n && raw[p] >= b'0' && raw[p] <= b'9' {
+				return .Err("json: leading zero in number at byte " + start.ToString())
+			}
+		} else if first >= b'1' && first <= b'9' {
+			for p < n {
+				let c = raw[p]
+				if c < b'0' || c > b'9' {
+					break
+				}
+				if digits < 18 {
+					intAcc = intAcc * 10 + (c - b'0') as I64
+				}
+				digits += 1
+				p += 1
+			}
+		} else {
+			return .Err("json: invalid number at byte " + start.ToString())
+		}
+		var isFloat = false
+		if p < n && raw[p] == b'.' {
+			isFloat = true
+			p += 1
+			let fracStart = p
+			for p < n && raw[p] >= b'0' && raw[p] <= b'9' {
+				p += 1
+			}
+			if p == fracStart {
+				return .Err("json: missing fraction digits at byte " + start.ToString())
+			}
+		}
+		if p < n && (raw[p] == b'e' || raw[p] == b'E') {
+			isFloat = true
+			p += 1
+			if p < n && (raw[p] == b'+' || raw[p] == b'-') {
+				p += 1
+			}
+			let expStart = p
+			for p < n && raw[p] >= b'0' && raw[p] <= b'9' {
+				p += 1
+			}
+			if p == expStart {
+				return .Err("json: missing exponent digits at byte " + start.ToString())
+			}
+		}
+		self.pos = p
+		if !isFloat && digits <= 18 {
+			return .Ok(if neg { -intAcc } else { intAcc })
+		}
+		let slice = self.src.Slice(start, p)
+		if !isFloat {
+			if let .Some(v) = I64.Parse(slice) {
+				return .Ok(v)
+			}
+		}
+		match F64.Parse(slice) {
+			.Some(f) => .Ok(f as I64)
+			.None => .Err("json: invalid number: " + slice)
+		}
+	}
+}

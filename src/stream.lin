@@ -1,6 +1,4 @@
-//! OpenAI streaming chat chunk decoder and `StreamAccumulator`.
-
-import std.strings
+//! OpenAI streaming chat chunk models and zero-DOM chunk JSON decoder.
 
 // --- Streaming Chat Chunk Models ---
 
@@ -48,6 +46,96 @@ def ChatChunk {
 	}
 }
 
+fun StreamDecodeToolCallDeltaFunction(var p: JParser) -> struct(String, String) ! String {
+	p.SkipWs()
+	if p.pos >= p.n || p.raw[p.pos] != b'{' {
+		try p.SkipValue()
+		return .Ok(.("", ""))
+	}
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	var name = ""
+	var args = ""
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(.("", ""))
+	}
+	for {
+		p.SkipWs()
+		let fk = try p.ParseString()
+		try p.ExpectColon()
+		if fk == "name" {
+			name = try p.ParseStrField("")
+		} else if fk == "arguments" {
+			args = try p.ParseStrField("")
+		} else {
+			try p.SkipValue()
+		}
+		if try p.StepObjectSep() {
+			return .Ok(.(name, args))
+		}
+	}
+	.Err("json: unterminated object")
+}
+
+fun StreamDecodeToolCallDeltaItem(var p: JParser, defaultIdx: I64) -> ToolCallDelta ! String {
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	var idx = defaultIdx
+	var id = ""
+	var kind = ""
+	var name = ""
+	var args = ""
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(ToolCallDelta{
+			index: idx
+			id: id
+			kind: kind
+			name: name
+			arguments: args
+		})
+	}
+	for {
+		p.SkipWs()
+		let k = try p.ParseString()
+		try p.ExpectColon()
+		if k == "index" {
+			idx = try p.ParseNumberI64OrSkip(defaultIdx)
+		} else if k == "id" {
+			id = try p.ParseStrField("")
+		} else if k == "type" {
+			kind = try p.ParseStrField("")
+		} else if k == "function" {
+			let pair = try StreamDecodeToolCallDeltaFunction(var p)
+			name = pair.0
+			args = pair.1
+		} else {
+			try p.SkipValue()
+		}
+		if try p.StepObjectSep() {
+			return .Ok(ToolCallDelta{
+				index: idx
+				id: id
+				kind: kind
+				name: name
+				arguments: args
+			})
+		}
+	}
+	.Err("json: unterminated object")
+}
+
 fun StreamDecodeToolCallDeltas(var p: JParser) -> List[ToolCallDelta] ! String {
 	p.SkipWs()
 	let out: List[ToolCallDelta] = List[ToolCallDelta].WithCapacity(1)
@@ -72,123 +160,142 @@ fun StreamDecodeToolCallDeltas(var p: JParser) -> List[ToolCallDelta] ! String {
 		if p.pos >= p.n || p.raw[p.pos] != b'{' {
 			try p.SkipValue()
 		} else {
-			if p.depth >= MAX_JSON_DEPTH {
-				return .Err("json: maximum nesting depth exceeded")
-			}
-			p.depth += 1
-			p.pos += 1
-			var idx = ti
-			var id = ""
-			var kind = ""
-			var name = ""
-			var args = ""
-			p.SkipWs()
-			if p.pos < p.n && p.raw[p.pos] == b'}' {
-				p.pos += 1
-				p.depth -= 1
-			} else {
-				for {
-					p.SkipWs()
-					let k = try p.ParseString()
-					p.SkipWs()
-					if p.pos >= p.n || p.raw[p.pos] != b':' {
-						return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-					}
-					p.pos += 1
-					if k == "index" {
-						idx = try p.ParseNumberI64OrSkip(ti)
-					} else if k == "id" {
-						id = try p.ParseStrField("")
-					} else if k == "type" {
-						kind = try p.ParseStrField("")
-					} else if k == "function" {
-						p.SkipWs()
-						if p.pos >= p.n || p.raw[p.pos] != b'{' {
-							try p.SkipValue()
-						} else {
-							if p.depth >= MAX_JSON_DEPTH {
-								return .Err("json: maximum nesting depth exceeded")
-							}
-							p.depth += 1
-							p.pos += 1
-							p.SkipWs()
-							if p.pos < p.n && p.raw[p.pos] == b'}' {
-								p.pos += 1
-								p.depth -= 1
-							} else {
-								for {
-									p.SkipWs()
-									let fk = try p.ParseString()
-									p.SkipWs()
-									if p.pos >= p.n || p.raw[p.pos] != b':' {
-										return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-									}
-									p.pos += 1
-									if fk == "name" {
-										name = try p.ParseStrField("")
-									} else if fk == "arguments" {
-										args = try p.ParseStrField("")
-									} else {
-										try p.SkipValue()
-									}
-									p.SkipWs()
-									if p.pos >= p.n {
-										return .Err("json: unterminated object")
-									}
-									let fsep = p.raw[p.pos]
-									if fsep == b',' {
-										p.pos += 1
-									} else if fsep == b'}' {
-										p.pos += 1
-										p.depth -= 1
-										break
-									} else {
-										return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-									}
-								}
-							}
-						}
-					} else {
-						try p.SkipValue()
-					}
-					p.SkipWs()
-					if p.pos >= p.n {
-						return .Err("json: unterminated object")
-					}
-					let sep = p.raw[p.pos]
-					if sep == b',' {
-						p.pos += 1
-					} else if sep == b'}' {
-						p.pos += 1
-						p.depth -= 1
-						break
-					} else {
-						return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-					}
-				}
-			}
-			out.Push(ToolCallDelta{
-				index: idx
-				id: id
-				kind: kind
-				name: name
-				arguments: args
-			})
+			out.Push(try StreamDecodeToolCallDeltaItem(var p, ti))
 		}
 		ti += 1
-		p.SkipWs()
-		if p.pos >= p.n {
-			return .Err("json: unterminated array")
-		}
-		let asep = p.raw[p.pos]
-		if asep == b',' {
-			p.pos += 1
-		} else if asep == b']' {
-			p.pos += 1
-			p.depth -= 1
+		if try p.StepArraySep() {
 			return .Ok(out)
+		}
+	}
+	.Err("json: unterminated array")
+}
+
+fun StreamDecodeChatDelta(var p: JParser) -> ChatDelta ! String {
+	p.SkipWs()
+	if p.pos >= p.n || p.raw[p.pos] != b'{' {
+		try p.SkipValue()
+		return .Ok(ChatDelta{
+			role: ""
+			content: ""
+			reasoningContent: ""
+			toolCalls: []
+		})
+	}
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	var role = ""
+	var content = ""
+	var reasoning = ""
+	var tcDeltas: List[ToolCallDelta] = []
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(ChatDelta{
+			role: ""
+			content: ""
+			reasoningContent: ""
+			toolCalls: tcDeltas
+		})
+	}
+	for {
+		p.SkipWs()
+		let dk = try p.ParseString()
+		try p.ExpectColon()
+		if dk == "role" {
+			role = try p.ParseStrField("")
+		} else if dk == "content" {
+			content = try p.ParseStrField("")
+		} else if dk == "reasoning_content" {
+			reasoning = try p.ParseStrField("")
+		} else if dk == "tool_calls" {
+			tcDeltas = try StreamDecodeToolCallDeltas(var p)
 		} else {
-			return .Err("json: expected ',' or ']' in array at byte " + p.pos.ToString())
+			try p.SkipValue()
+		}
+		if try p.StepObjectSep() {
+			return .Ok(ChatDelta{
+				role: role
+				content: content
+				reasoningContent: reasoning
+				toolCalls: tcDeltas
+			})
+		}
+	}
+	.Err("json: unterminated object")
+}
+
+fun StreamDecodeChatChunkChoice(var p: JParser, defaultIdx: I64) -> ChatChunkChoice ! String {
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	var idx = defaultIdx
+	var finishReason = ""
+	var delta = ChatDelta{
+		role: ""
+		content: ""
+		reasoningContent: ""
+		toolCalls: []
+	}
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b'}' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(ChatChunkChoice{ index: idx; delta: delta; finishReason: finishReason })
+	}
+	for {
+		p.SkipWs()
+		let ck = try p.ParseString()
+		try p.ExpectColon()
+		if ck == "index" {
+			idx = try p.ParseNumberI64OrSkip(defaultIdx)
+		} else if ck == "finish_reason" {
+			finishReason = try p.ParseStrField("")
+		} else if ck == "delta" {
+			delta = try StreamDecodeChatDelta(var p)
+		} else {
+			try p.SkipValue()
+		}
+		if try p.StepObjectSep() {
+			return .Ok(ChatChunkChoice{ index: idx; delta: delta; finishReason: finishReason })
+		}
+	}
+	.Err("json: unterminated object")
+}
+
+fun StreamDecodeChatChunkChoices(var p: JParser, choices: List[ChatChunkChoice]) -> Unit ! String {
+	p.SkipWs()
+	if p.pos >= p.n || p.raw[p.pos] != b'[' {
+		try p.SkipValue()
+		return .Ok(.())
+	}
+	if p.depth >= MAX_JSON_DEPTH {
+		return .Err("json: maximum nesting depth exceeded")
+	}
+	p.depth += 1
+	p.pos += 1
+	p.SkipWs()
+	if p.pos < p.n && p.raw[p.pos] == b']' {
+		p.pos += 1
+		p.depth -= 1
+		return .Ok(.())
+	}
+	var ci = 0
+	for {
+		p.SkipWs()
+		if p.pos >= p.n || p.raw[p.pos] != b'{' {
+			try p.SkipValue()
+		} else {
+			choices.Push(try StreamDecodeChatChunkChoice(var p, ci))
+		}
+		ci += 1
+		if try p.StepArraySep() {
+			return .Ok(.())
 		}
 	}
 	.Err("json: unterminated array")
@@ -224,11 +331,7 @@ fun StreamParseChatChunkInner(data: String) -> ChatChunk ! String {
 		for {
 			p.SkipWs()
 			let k = try p.ParseString()
-			p.SkipWs()
-			if p.pos >= p.n || p.raw[p.pos] != b':' {
-				return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-			}
-			p.pos += 1
+			try p.ExpectColon()
 			if k == "id" {
 				id = try p.ParseStrField("")
 			} else if k == "object" {
@@ -246,160 +349,12 @@ fun StreamParseChatChunkInner(data: String) -> ChatChunk ! String {
 					usage = .Some(try StreamDecodeUsage(var p))
 				}
 			} else if k == "choices" {
-				p.SkipWs()
-				if p.pos >= p.n || p.raw[p.pos] != b'[' {
-					try p.SkipValue()
-				} else {
-					p.depth += 1
-					p.pos += 1
-					p.SkipWs()
-					if p.pos < p.n && p.raw[p.pos] == b']' {
-						p.pos += 1
-						p.depth -= 1
-					} else {
-						var ci = 0
-						for {
-							p.SkipWs()
-							if p.pos >= p.n || p.raw[p.pos] != b'{' {
-								try p.SkipValue()
-							} else {
-								p.depth += 1
-								p.pos += 1
-								var idx = ci
-								var finishReason = ""
-								var role = ""
-								var content = ""
-								var reasoning = ""
-								var tcDeltas: List[ToolCallDelta] = []
-								p.SkipWs()
-								if p.pos < p.n && p.raw[p.pos] == b'}' {
-									p.pos += 1
-									p.depth -= 1
-								} else {
-									for {
-										p.SkipWs()
-										let ck = try p.ParseString()
-										p.SkipWs()
-										if p.pos >= p.n || p.raw[p.pos] != b':' {
-											return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-										}
-										p.pos += 1
-										if ck == "index" {
-											idx = try p.ParseNumberI64OrSkip(ci)
-										} else if ck == "finish_reason" {
-											finishReason = try p.ParseStrField("")
-										} else if ck == "delta" {
-											p.SkipWs()
-											if p.pos >= p.n || p.raw[p.pos] != b'{' {
-												try p.SkipValue()
-											} else {
-												p.depth += 1
-												p.pos += 1
-												p.SkipWs()
-												if p.pos < p.n && p.raw[p.pos] == b'}' {
-													p.pos += 1
-													p.depth -= 1
-												} else {
-													for {
-														p.SkipWs()
-														let dk = try p.ParseString()
-														p.SkipWs()
-														if p.pos >= p.n || p.raw[p.pos] != b':' {
-															return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-														}
-														p.pos += 1
-														if dk == "role" {
-															role = try p.ParseStrField("")
-														} else if dk == "content" {
-															content = try p.ParseStrField("")
-														} else if dk == "reasoning_content" {
-															reasoning = try p.ParseStrField("")
-														} else if dk == "tool_calls" {
-															tcDeltas = try StreamDecodeToolCallDeltas(var p)
-														} else {
-															try p.SkipValue()
-														}
-														p.SkipWs()
-														if p.pos >= p.n {
-															return .Err("json: unterminated object")
-														}
-														let dsep = p.raw[p.pos]
-														if dsep == b',' {
-															p.pos += 1
-														} else if dsep == b'}' {
-															p.pos += 1
-															p.depth -= 1
-															break
-														} else {
-															return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-														}
-													}
-												}
-											}
-										} else {
-											try p.SkipValue()
-										}
-										p.SkipWs()
-										if p.pos >= p.n {
-											return .Err("json: unterminated object")
-										}
-										let csep = p.raw[p.pos]
-										if csep == b',' {
-											p.pos += 1
-										} else if csep == b'}' {
-											p.pos += 1
-											p.depth -= 1
-											break
-										} else {
-											return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-										}
-									}
-								}
-								choices.Push(ChatChunkChoice{
-									index: idx
-									delta: ChatDelta{
-										role: role
-										content: content
-										reasoningContent: reasoning
-										toolCalls: tcDeltas
-									}
-									finishReason: finishReason
-								})
-							}
-							ci += 1
-							p.SkipWs()
-							if p.pos >= p.n {
-								return .Err("json: unterminated array")
-							}
-							let asep = p.raw[p.pos]
-							if asep == b',' {
-								p.pos += 1
-							} else if asep == b']' {
-								p.pos += 1
-								p.depth -= 1
-								break
-							} else {
-								return .Err("json: expected ',' or ']' in array at byte " + p.pos.ToString())
-							}
-						}
-					}
-				}
+				try StreamDecodeChatChunkChoices(var p, choices)
 			} else {
 				try p.SkipValue()
 			}
-			p.SkipWs()
-			if p.pos >= p.n {
-				return .Err("json: unterminated object")
-			}
-			let sep = p.raw[p.pos]
-			if sep == b',' {
-				p.pos += 1
-			} else if sep == b'}' {
-				p.pos += 1
-				p.depth = 0
+			if try p.StepObjectSep() {
 				break
-			} else {
-				return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
 			}
 		}
 	}
@@ -423,644 +378,4 @@ pub fun ParseChatChunk(data: String) -> ChatChunk ! LlmError {
 		.Ok(chunk) => .Ok(chunk)
 		.Err(e) => .Err(LlmError.Parse("chat chunk: " + e))
 	}
-}
-
-// --- Stream Accumulator ---
-
-struct ToolCallAcc {
-	index: I64
-	id: String
-	kind: String
-	name: String
-	arguments: StringBuilder
-}
-
-struct ChoiceAcc {
-	index: I64
-	role: String
-	content: StringBuilder
-	reasoning: StringBuilder
-	finishReason: String
-	toolCalls: List[ToolCallAcc]
-}
-
-/// Accumulates streaming `ChatChunk` deltas (text and tool calls) into a complete `ChatResponse`.
-pub struct StreamAccumulator {
-	id: String
-	object: String
-	created: I64
-	model: String
-	choices: List[ChoiceAcc]
-	usage: Usage
-	done: Bool
-}
-
-def StreamAccumulator {
-	/// Creates a fresh `StreamAccumulator`.
-	pub fun New() -> StreamAccumulator {
-		StreamAccumulator{
-			id: ""
-			object: "chat.completion"
-			created: 0
-			model: ""
-			choices: []
-			usage: Usage{ promptTokens: 0; completionTokens: 0; totalTokens: 0 }
-			done: false
-		}
-	}
-
-	fun FindOrCreateChoice(var self, index: I64) -> I64 {
-		var i = 0
-		for i < self.choices.Len() {
-			if self.choices[i].index == index {
-				return i
-			}
-			i += 1
-		}
-		let pos = self.choices.Len()
-		self.choices.Push(ChoiceAcc{
-			index: index
-			role: "assistant"
-			content: StringBuilder.New()
-			reasoning: StringBuilder.New()
-			finishReason: ""
-			toolCalls: []
-		})
-		pos
-	}
-
-	/// Merges a single `ChatChunk` into the accumulator.
-	pub fun Push(var self, chunk: ChatChunk) {
-		if chunk.id != "" {
-			self.id = chunk.id
-		}
-		if chunk.created != 0 {
-			self.created = chunk.created
-		}
-		if chunk.model != "" {
-			self.model = chunk.model
-		}
-		if let .Some(u) = chunk.usage {
-			self.usage = u
-		}
-		var ci = 0
-		for ci < chunk.choices.Len() {
-			let ch = chunk.choices[ci]
-			let slot = self.FindOrCreateChoice(ch.index)
-			var acc = self.choices[slot]
-			if ch.delta.role != "" {
-				acc.role = ch.delta.role
-			}
-			if ch.delta.content != "" {
-				acc.content.Append(ch.delta.content)
-			}
-			if ch.delta.reasoningContent != "" {
-				acc.reasoning.Append(ch.delta.reasoningContent)
-			}
-			if ch.finishReason != "" {
-				acc.finishReason = ch.finishReason
-			}
-			var ti = 0
-			for ti < ch.delta.toolCalls.Len() {
-				let td = ch.delta.toolCalls[ti]
-				var found = -1
-				var k = 0
-				for k < acc.toolCalls.Len() {
-					if acc.toolCalls[k].index == td.index {
-						found = k
-						break
-					}
-					k += 1
-				}
-				if found < 0 {
-					found = acc.toolCalls.Len()
-					acc.toolCalls.Push(ToolCallAcc{
-						index: td.index
-						id: ""
-						kind: "function"
-						name: ""
-						arguments: StringBuilder.New()
-					})
-				}
-				var tc = acc.toolCalls[found]
-				if td.id != "" {
-					tc.id = td.id
-				}
-				if td.kind != "" {
-					tc.kind = td.kind
-				}
-				if td.name != "" {
-					tc.name = tc.name + td.name
-				}
-				if td.arguments != "" {
-					tc.arguments.Append(td.arguments)
-				}
-				acc.toolCalls[found] = tc
-				ti += 1
-			}
-			self.choices[slot] = acc
-			ci += 1
-		}
-	}
-
-	/// Processes a single `SseEvent`, returning `true` when `[DONE]` is received.
-	pub fun FeedSseEvent(var self, ev: SseEvent) -> Bool ! LlmError {
-		let trimmed = TrimAsciiWsFast(ev.data)
-		if trimmed == "" {
-			return .Ok(false)
-		}
-		if trimmed == "[DONE]" {
-			self.done = true
-			return .Ok(true)
-		}
-		match self.FeedChunkJson(trimmed) {
-			.Ok(_) => .Ok(false)
-			.Err(e) => .Err(LlmError.Parse("chat chunk: " + e))
-		}
-	}
-
-	/// Returns `true` if a `[DONE]` sentinel event has been observed.
-	pub fun IsDone(self) -> Bool {
-		self.done
-	}
-
-	/// Returns the accumulated text content of the first choice so far.
-	pub fun Content(self) -> String {
-		if self.choices.Len() == 0 {
-			return ""
-		}
-		self.choices[0].content.Build()
-	}
-
-	/// Returns the accumulated reasoning content of the first choice (e.g. DeepSeek R1).
-	pub fun ReasoningContent(self) -> String {
-		if self.choices.Len() == 0 {
-			return ""
-		}
-		self.choices[0].reasoning.Build()
-	}
-
-	/// Builds the final assembled `ChatResponse`.
-	pub fun Build(self) -> ChatResponse {
-		let outChoices: List[ChatChoice] = []
-		var i = 0
-		for i < self.choices.Len() {
-			let acc = self.choices[i]
-			let tcs: List[ToolCall] = []
-			var j = 0
-			for j < acc.toolCalls.Len() {
-				let tc = acc.toolCalls[j]
-				tcs.Push(ToolCall{
-					id: tc.id
-					kind: tc.kind
-					function: ToolCallFunction{ name: tc.name; arguments: tc.arguments.Build() }
-				})
-				j += 1
-			}
-			let msg = ChatMessage{
-				role: acc.role
-				content: acc.content.Build()
-				name: ""
-				toolCalls: tcs
-				toolCallId: ""
-			}
-			outChoices.Push(ChatChoice{ index: acc.index; message: msg; finishReason: acc.finishReason })
-			i += 1
-		}
-		ChatResponse{
-			id: self.id
-			object: self.object
-			created: self.created
-			model: self.model
-			choices: outChoices
-			usage: self.usage
-		}
-	}
-
-	fun FeedChunkJson(var self, data: String) -> Unit ! String {
-		var p = JParser.New(data)
-		p.SkipWs()
-		if p.pos >= p.n {
-			return .Err("json: unexpected end of input")
-		}
-		if p.raw[p.pos] != b'{' {
-			try p.SkipValue()
-			p.SkipWs()
-			if p.pos != p.n {
-				return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
-			}
-			return .Err("expected JSON object")
-		}
-		p.depth = 1
-		p.pos += 1
-		p.SkipWs()
-		if p.pos < p.n && p.raw[p.pos] == b'}' {
-			p.pos += 1
-			p.depth = 0
-		} else {
-			for {
-				p.SkipWs()
-				let k = try p.ParseString()
-				p.SkipWs()
-				if p.pos >= p.n || p.raw[p.pos] != b':' {
-					return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-				}
-				p.pos += 1
-				if k == "id" {
-					let id = try p.ParseStrField("")
-					if id != "" {
-						self.id = id
-					}
-				} else if k == "object" {
-					_ = try p.ParseStrField("")
-				} else if k == "created" {
-					let created = try p.ParseNumberI64OrSkip(0)
-					if created != 0 {
-						self.created = created
-					}
-				} else if k == "model" {
-					let model = try p.ParseStrField("")
-					if model != "" {
-						self.model = model
-					}
-				} else if k == "usage" {
-					p.SkipWs()
-					if p.pos < p.n && p.raw[p.pos] == b'n' {
-						try p.SkipValue()
-					} else {
-						self.usage = try StreamDecodeUsage(var p)
-					}
-				} else if k == "choices" {
-					p.SkipWs()
-					if p.pos >= p.n || p.raw[p.pos] != b'[' {
-						try p.SkipValue()
-					} else {
-						p.depth += 1
-						p.pos += 1
-						p.SkipWs()
-						if p.pos < p.n && p.raw[p.pos] == b']' {
-							p.pos += 1
-							p.depth -= 1
-						} else {
-							var ci = 0
-							for {
-								p.SkipWs()
-								if p.pos >= p.n || p.raw[p.pos] != b'{' {
-									try p.SkipValue()
-								} else {
-									p.depth += 1
-									p.pos += 1
-									var idx = ci
-									var slot: I64 = -1
-									var finishReason = ""
-									var role = ""
-									var content = ""
-									var reasoning = ""
-									p.SkipWs()
-									if p.pos < p.n && p.raw[p.pos] == b'}' {
-										p.pos += 1
-										p.depth -= 1
-										_ = self.FindOrCreateChoice(idx)
-									} else {
-										for {
-											p.SkipWs()
-											let ck = try p.ParseString()
-											p.SkipWs()
-											if p.pos >= p.n || p.raw[p.pos] != b':' {
-												return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-											}
-											p.pos += 1
-											if ck == "index" {
-												idx = try p.ParseNumberI64OrSkip(ci)
-											} else if ck == "finish_reason" {
-												finishReason = try p.ParseStrField("")
-											} else if ck == "delta" {
-												p.SkipWs()
-												if p.pos >= p.n || p.raw[p.pos] != b'{' {
-													try p.SkipValue()
-												} else {
-													p.depth += 1
-													p.pos += 1
-													p.SkipWs()
-													if p.pos < p.n && p.raw[p.pos] == b'}' {
-														p.pos += 1
-														p.depth -= 1
-													} else {
-														for {
-															p.SkipWs()
-															let dk = try p.ParseString()
-															p.SkipWs()
-															if p.pos >= p.n || p.raw[p.pos] != b':' {
-																return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-															}
-															p.pos += 1
-															if dk == "role" {
-																role = try p.ParseStrField("")
-															} else if dk == "content" {
-																content = try p.ParseStrField("")
-															} else if dk == "reasoning_content" {
-																reasoning = try p.ParseStrField("")
-															} else if dk == "tool_calls" {
-																if slot < 0 {
-																	slot = self.FindOrCreateChoice(idx)
-																}
-																var cAcc = self.choices[slot]
-																try MergeToolCallDeltasIntoAcc(var p, var cAcc)
-																self.choices[slot] = cAcc
-															} else {
-																try p.SkipValue()
-															}
-															p.SkipWs()
-															if p.pos >= p.n {
-																return .Err("json: unterminated object")
-															}
-															let dsep = p.raw[p.pos]
-															if dsep == b',' {
-																p.pos += 1
-															} else if dsep == b'}' {
-																p.pos += 1
-																p.depth -= 1
-																break
-															} else {
-																return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-															}
-														}
-													}
-												}
-											} else {
-												try p.SkipValue()
-											}
-											p.SkipWs()
-											if p.pos >= p.n {
-												return .Err("json: unterminated object")
-											}
-											let csep = p.raw[p.pos]
-											if csep == b',' {
-												p.pos += 1
-											} else if csep == b'}' {
-												p.pos += 1
-												p.depth -= 1
-												break
-											} else {
-												return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-											}
-										}
-										if slot < 0 {
-											slot = self.FindOrCreateChoice(idx)
-										}
-										var cAcc = self.choices[slot]
-										if role != "" {
-											cAcc.role = role
-										}
-										if content != "" {
-											cAcc.content.Append(content)
-										}
-										if reasoning != "" {
-											cAcc.reasoning.Append(reasoning)
-										}
-										if finishReason != "" {
-											cAcc.finishReason = finishReason
-										}
-										self.choices[slot] = cAcc
-									}
-								}
-								ci += 1
-								p.SkipWs()
-								if p.pos >= p.n {
-									return .Err("json: unterminated array")
-								}
-								let asep = p.raw[p.pos]
-								if asep == b',' {
-									p.pos += 1
-								} else if asep == b']' {
-									p.pos += 1
-									p.depth -= 1
-									break
-								} else {
-									return .Err("json: expected ',' or ']' in array at byte " + p.pos.ToString())
-								}
-							}
-						}
-					}
-				} else {
-					try p.SkipValue()
-				}
-				p.SkipWs()
-				if p.pos >= p.n {
-					return .Err("json: unterminated object")
-				}
-				let sep = p.raw[p.pos]
-				if sep == b',' {
-					p.pos += 1
-				} else if sep == b'}' {
-					p.pos += 1
-					p.depth = 0
-					break
-				} else {
-					return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-				}
-			}
-		}
-		p.SkipWs()
-		if p.pos != p.n {
-			return .Err("json: unexpected trailing characters at byte " + p.pos.ToString())
-		}
-		.Ok(.())
-	}
-}
-
-fun MergeToolCallDeltasIntoAcc(var p: JParser, var choiceAcc: ChoiceAcc) -> Unit ! String {
-	p.SkipWs()
-	if p.pos >= p.n || p.raw[p.pos] != b'[' {
-		try p.SkipValue()
-		return .Ok(.())
-	}
-	if p.depth >= MAX_JSON_DEPTH {
-		return .Err("json: maximum nesting depth exceeded")
-	}
-	p.depth += 1
-	p.pos += 1
-	p.SkipWs()
-	if p.pos < p.n && p.raw[p.pos] == b']' {
-		p.pos += 1
-		p.depth -= 1
-		return .Ok(.())
-	}
-	var ti = 0
-	for {
-		p.SkipWs()
-		if p.pos >= p.n || p.raw[p.pos] != b'{' {
-			try p.SkipValue()
-		} else {
-			if p.depth >= MAX_JSON_DEPTH {
-				return .Err("json: maximum nesting depth exceeded")
-			}
-			p.depth += 1
-			p.pos += 1
-			var idx = ti
-			var id = ""
-			var kind = ""
-			var name = ""
-			var args = ""
-			p.SkipWs()
-			if p.pos < p.n && p.raw[p.pos] == b'}' {
-				p.pos += 1
-				p.depth -= 1
-			} else {
-				for {
-					p.SkipWs()
-					let k = try p.ParseString()
-					p.SkipWs()
-					if p.pos >= p.n || p.raw[p.pos] != b':' {
-						return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-					}
-					p.pos += 1
-					if k == "index" {
-						idx = try p.ParseNumberI64OrSkip(ti)
-					} else if k == "id" {
-						id = try p.ParseStrField("")
-					} else if k == "type" {
-						kind = try p.ParseStrField("")
-					} else if k == "function" {
-						p.SkipWs()
-						if p.pos >= p.n || p.raw[p.pos] != b'{' {
-							try p.SkipValue()
-						} else {
-							if p.depth >= MAX_JSON_DEPTH {
-								return .Err("json: maximum nesting depth exceeded")
-							}
-							p.depth += 1
-							p.pos += 1
-							p.SkipWs()
-							if p.pos < p.n && p.raw[p.pos] == b'}' {
-								p.pos += 1
-								p.depth -= 1
-							} else {
-								for {
-									p.SkipWs()
-									let fk = try p.ParseString()
-									p.SkipWs()
-									if p.pos >= p.n || p.raw[p.pos] != b':' {
-										return .Err("json: expected ':' after object key at byte " + p.pos.ToString())
-									}
-									p.pos += 1
-									if fk == "name" {
-										name = try p.ParseStrField("")
-									} else if fk == "arguments" {
-										args = try p.ParseStrField("")
-									} else {
-										try p.SkipValue()
-									}
-									p.SkipWs()
-									if p.pos >= p.n {
-										return .Err("json: unterminated object")
-									}
-									let fsep = p.raw[p.pos]
-									if fsep == b',' {
-										p.pos += 1
-									} else if fsep == b'}' {
-										p.pos += 1
-										p.depth -= 1
-										break
-									} else {
-										return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-									}
-								}
-							}
-						}
-					} else {
-						try p.SkipValue()
-					}
-					p.SkipWs()
-					if p.pos >= p.n {
-						return .Err("json: unterminated object")
-					}
-					let sep = p.raw[p.pos]
-					if sep == b',' {
-						p.pos += 1
-					} else if sep == b'}' {
-						p.pos += 1
-						p.depth -= 1
-						break
-					} else {
-						return .Err("json: expected ',' or '}' in object at byte " + p.pos.ToString())
-					}
-				}
-			}
-			var found = -1
-			var k = 0
-			for k < choiceAcc.toolCalls.Len() {
-				if choiceAcc.toolCalls[k].index == idx {
-					found = k
-					break
-				}
-				k += 1
-			}
-			if found < 0 {
-				found = choiceAcc.toolCalls.Len()
-				choiceAcc.toolCalls.Push(ToolCallAcc{
-					index: idx
-					id: ""
-					kind: "function"
-					name: ""
-					arguments: StringBuilder.New()
-				})
-			}
-			var tc = choiceAcc.toolCalls[found]
-			if id != "" {
-				tc.id = id
-			}
-			if kind != "" {
-				tc.kind = kind
-			}
-			if name != "" {
-				tc.name = if tc.name == "" { name } else { tc.name + name }
-			}
-			if args != "" {
-				tc.arguments.Append(args)
-			}
-			choiceAcc.toolCalls[found] = tc
-		}
-		ti += 1
-		p.SkipWs()
-		if p.pos >= p.n {
-			return .Err("json: unterminated array")
-		}
-		let asep = p.raw[p.pos]
-		if asep == b',' {
-			p.pos += 1
-		} else if asep == b']' {
-			p.pos += 1
-			p.depth -= 1
-			return .Ok(.())
-		} else {
-			return .Err("json: expected ',' or ']' in array at byte " + p.pos.ToString())
-		}
-	}
-	.Err("json: unterminated array")
-}
-
-/// Parses an entire SSE response stream string and accumulates it into a `ChatResponse`.
-pub fun AccumulateStream(rawSse: String) -> ChatResponse ! LlmError {
-	var parser = SseParser.New()
-	var acc = StreamAccumulator.New()
-	let events = parser.Feed(rawSse)
-	var i = 0
-	for i < events.Len() {
-		let done = try acc.FeedSseEvent(events[i])
-		if done {
-			return .Ok(acc.Build())
-		}
-		i += 1
-	}
-	let tail = parser.Finish()
-	var j = 0
-	for j < tail.Len() {
-		let done = try acc.FeedSseEvent(tail[j])
-		if done {
-			return .Ok(acc.Build())
-		}
-		j += 1
-	}
-	.Ok(acc.Build())
 }
