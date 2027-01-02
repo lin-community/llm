@@ -1,0 +1,50 @@
+# llm (lin-community/llm) — v0.1.8
+
+> Pure-Lin multi-provider LLM HTTP/HTTPS API client (`Lin >= 0.22.0`, `0 unsafe`, `0 FFI`, native pure-Lin TLS 1.3 via `lin-community/tls >= 0.5.0`): OpenAI, Anthropic (Claude Messages), Google Gemini (GenerateContent), DeepSeek, Ollama, and custom OpenAI-compatible gateways with tool calling, embeddings, model listing, and incremental SSE streaming.
+
+- Repository: https://github.com/lin-community/llm
+- License: Apache-2.0
+- Dependencies: `lin-community/tls >= 0.5.0`
+- Docs: `README.md`, `README.zh-CN.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`
+
+## Installation (`lin.toml`)
+
+```toml
+[dependencies]
+"lin-community/llm" = "0.1.8"
+```
+
+## Core Public APIs (`import llm`)
+
+- **Client & Config**: `ClientConfig` (`OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`, `Ollama`, `OllamaAt`, `Custom`, `WithOrganization`, `WithTimeoutMs`, `WithRootCaPem`, `WithHeader`), `Client` (`Chat`, `ChatStream`, `AnthropicChat`, `AnthropicChatStream`, `GeminiGenerate`, `GeminiGenerateStream`, `Embeddings`, `ListModels`), `DEFAULT_TIMEOUT_MS` (`60000`), `DEFAULT_MAX_RESPONSE_BYTES` (`16 MiB`).
+- **Models**: `ChatMessage` (`System`, `User`, `Assistant`, `AssistantToolCalls`, `Tool`), `ToolDef`, `ToolFunction`, `ToolCall`, `ToolCallFunction`, `ResponseFormat`, `ChatRequest`, `ChatChoice`, `Usage`, `ChatResponse` (`FirstContent`, `FirstMessage`, `FirstToolCalls`, `FirstFinishReason`), `EmbeddingRequest`, `EmbeddingItem`, `EmbeddingResponse`, `ModelInfo`, `ListModelsResponse`.
+- **Codecs & Streaming**: `EncodeChatRequest`, `DecodeChatResponse`, `EncodeEmbeddingRequest`, `DecodeEmbeddingResponse`, `DecodeListModelsResponse`, `EncodeAnthropicRequest`, `DecodeAnthropicResponse`, `ParseAnthropicSseEvent`, `AccumulateAnthropicStream`, `ValidateGeminiModelName`, `EncodeGeminiRequest`, `DecodeGeminiResponse`, `AccumulateGeminiStream`, `ParseChatChunk`, `StreamAccumulator`, `AccumulateStream`, `DecodeChunkedBody`.
+- **Errors**: `LlmErrorKind`, `LlmError` (`Format`, `IsRateLimit`, `IsAuthError`, `IsRetryable`), `ParseErrorResponse`.
+
+## Quick Start
+
+```lin
+import std.os
+import llm
+
+let client = llm.Client.OpenAI(os.Env("OPENAI_API_KEY"))
+let req = llm.ChatRequest.New("gpt-4o-mini", [
+	llm.ChatMessage.System("You are a concise assistant."),
+	llm.ChatMessage.User("Say hello in one sentence."),
+]).WithTemperature(0.3).WithMaxTokens(128)
+let resp = try client.Chat(req)
+Println(resp.FirstContent())
+```
+
+## Verified Benchmarks (`v0.1.8`, `Lin 0.22.0 --opt speed`, `aarch64-macos`)
+
+- `BenchSseEventParsing`: `1.4 us` (`412.7 MB/s`, `400 B / 4 allocs`)
+- `BenchSseStreamAccumulate`: `11.2 us` (`88.2 MB/s`, `1.3 KB / 19 allocs`)
+- `BenchChatRequestEncode`: `1.6 us` (`413.7 MB/s`, `1.0 KB / 2 allocs`)
+- `BenchChatResponseDecode`: `3.8 us` (`98.2 MB/s`, `455 B / 8 allocs`)
+
+## Honest Limitations
+
+- HTTP/1.1 + SSE client only (no HTTP/2 multiplexing or WebSocket Realtime API in `v0.1.x`).
+- No built-in automatic retry/backoff loop (compose with `lin-community/resilience` using `LlmError.IsRetryable()`).
+- Network transport requires `BuildTarget.HAS_NET`; offline codecs and SSE parsers compile on `wasm32-wasi`.
